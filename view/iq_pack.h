@@ -37,7 +37,7 @@
 #define IQP_FMT_IQ8X4    4u   /* four antennas: [I0 Q0 I1 Q1 I2 Q2 I3 Q3] int8 a sample, as the dump engine writes them */
 #define IQP_FMT_IQ44_20M 5u   /* HDZero narrowband: bw=5 (30.72 MS/s) 3:2 decimated -> 20.48 MS/s 4+4-bit I/Q */
 #define IQP_FMT_IQ44_30M 6u   /* HDZero wideband: bw=5 tap=1 direct (30.72 MS/s) 4+4-bit I/Q */
-#define IQP_FMT_IQ44_27M 7u   /* HDZero wideband: bw=5 CP-resampled (30.72 -> 27.00 MS/s) 4+4-bit I/Q */
+#define IQP_FMT_IQ44_27M 7u   /* HDZero wideband: bw=5 native RXDFE or CP-resampled (27.00 MS/s) 4+4-bit I/Q */
 #define IQP_FMT_MASK     0x0fu
 #define IQP_FMT_ANT(f)   (((f) >> 4) & 3u)   /* in a frame header's fmt: which antenna, with ant mask 0x0f */
 #define IQP_FMT_PAUSE    0x80u   /* in a frame header's fmt: `lost` holds a receiver pause */
@@ -98,11 +98,16 @@ struct iqp_frame_hdr {
 #define IQP_F_HDZ20         0x00100000u   /* HDZero 20.48 MS/s 3:2 decimated IQ44 at bw=5 (stride=3 words/sample) */
 #define IQP_F_HDZ30         0x00200000u   /* HDZero 30.72 MS/s direct IQ44 at bw=5 tap=1 (stride=2 words/sample) */
 #define IQP_F_HDZ27_CP      0x00400000u   /* HDZero 27.00 MS/s CP-offloaded polyphase IQ44 at bw=5 */
+#define IQP_F_HDZ27_HW      0x00800000u   /* HDZero 27.00 MS/s native RXDFE hardware resampler IQ44 at bw=5 */
+#define IQP_F_WIDE_RF       0x10000000u   /* RX-only wideband RF: analog LPF (~33 MHz) + RXDFE ChFIR bypass */
+#define IQP_F_NCO_500K      0x20000000u   /* RXDFE hardware +500 kHz NCO to center X.5 MHz LO grid on integer MHz */
 
 #define IQP_STATUS(n, fmt, resumed) ((uint32_t)(n) | ((uint32_t)(fmt) << 16) | ((uint32_t)(resumed) << 24))
+#define IQP_STATUS_HW27_BIT     (1u << 25)
 #define IQP_STATUS_N(st)        ((st) & 0xffffu)
 #define IQP_STATUS_FMT(st)      (((st) >> 16) & 0xffu)
 #define IQP_STATUS_RESUMED(st)  (((st) >> 24) & 1u)
+#define IQP_STATUS_HW27(st)     (((st) >> 25) & 1u)
 
 #define IQP_STATS_MAGIC 0x53505149u   /* "IQPS" */
 struct iqp_stats {

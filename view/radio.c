@@ -323,9 +323,12 @@ static int chunk(const req_t *q, const req_t *next) {
     rsp_t r;
     struct iqp_stats st;
     if (read_exact(&r, sizeof r) < 0 || r.magic != MAGIC || r.cmd != CMD_IQ_STREAM_PACKED) return -1;
-    const unsigned f = IQP_STATUS_FMT(r.status), n = IQP_STATUS_N(r.status);
+    const unsigned f = IQP_STATUS_FMT(r.status), n = IQP_STATUS_N(r.status), hw27 = IQP_STATUS_HW27(r.status);
     const unsigned bytes = (f == IQP_FMT_IQ8X4 ? n * 8u : f == IQP_FMT_PH8X2 ? n * 2u + IQP_PH8X2_PRELUDE : n) + (unsigned)sizeof(struct iqp_frame_hdr);
     if (bytes > RADIO_FRAME_MAX || (next && ask(next) < 0)) return -1;
+    pthread_mutex_lock(&R.mu);
+    R.st.hw27 = hw27;
+    pthread_mutex_unlock(&R.mu);
     for (uint32_t i = 0; i < q->a[0]; i++) if (take_frame(bytes) < 0) return -1;
     if (read_exact(&st, sizeof st) < 0 || st.magic != IQP_STATS_MAGIC) return -1;
     pthread_mutex_lock(&R.mu);
@@ -487,7 +490,7 @@ int radio_start(int antennas, uint32_t flags) {
     /* IQP_FMT_PH8X2: 2 bytes a sample in frames (and transfers) twice as long: as many samples a frame, so the hook's cost
      * per frame stays spread as thin (raw frames of a quarter of the samples took it to 50 core cycles a sample) */
     const int four = (flags & IQP_F_FOUR) && antennas == RADIO_ALL, raw = four || ((flags & IQP_F_COMBINE) && antennas == RADIO_ALL);
-    const int hdz20 = (flags & IQP_F_HDZ20) != 0, hdz27 = (flags & IQP_F_HDZ27_CP) != 0, hdz30 = (flags & IQP_F_HDZ30) != 0 && !hdz27;
+    const int hdz20 = (flags & IQP_F_HDZ20) != 0, hdz27 = (flags & (IQP_F_HDZ27_HW | IQP_F_HDZ27_CP)) != 0, hdz30 = (flags & IQP_F_HDZ30) != 0 && !hdz27;
     const unsigned hdr = (unsigned)sizeof(struct iqp_frame_hdr);
     R.urb = (four || hdz30) ? RADIO_FRAME_MAX : (raw || hdz20 || hdz27) ? RADIO_FRAME_2 : RADIO_FRAME;
     R.first = (req_t){ MAGIC, CMD_IQ_STREAM_PACKED, { CHUNK, (uint32_t)antennas,

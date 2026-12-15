@@ -23,10 +23,12 @@ Status: **alpha** (host-tested end-to-end against `fpvDROID`'s synthetic HDZero 
    - **Video coding**: Variable-length DCT macroblocks (16×8 pixels: two 8×8 luma + two 8×8 chroma halves), decoded directly to **NV12** for the Goggles 3 `VIDEO0` display plane.
 
 2. **Sparrow2 radio & USB link** (from `mods/analog` / `OpenDJI`):
-   - Sparrow2's `bw=5` mode captures **20 MHz** RF at **30.72 MS/s**, while its internal USB bulk link to the goggles' main SoC carries **~25 MB/s**.
-   - `hook/hook.c` adds `IQP_FMT_IQ44_20M` (`IQP_F_HDZ20`): a phase-symmetric 3:2 decimator using Cortex-M7 `shadd16` (`(3*s0+s1)/4` at `t=0.25`, `(s1+3*s2)/4` at `t=1.75`) followed by single-cycle `ssat #4` saturating 4+4-bit I/Q packing.
-   - Output rate is **20.48 MS/s = 20.48 MB/s** (< 25 MB/s USB budget), which captures **100% of HDZero Narrowband (`540p60`, 14.74 MHz)** cleanly.
-   - Wideband 27 MHz modes exceed Sparrow2's known 20 MHz (`bw=5`) RF filter and 25 MB/s USB link, so live Sparrow2 reception targets **540p60 Narrowband**; all wideband modes are supported in the decoder (`--band wide` / `--replay`).
+   - Stock Sparrow2 `bw=5` captures **20 MHz** RF at **30.72 MS/s** (RFIC analog baseband LPF at `±10.1 MHz` and RXDFE digital Channel FIR at `±9.5 MHz`, `-39.9 dB` at `±11.72 MHz`), while widening `usb0bulk10` buffers in LK SRAM (`usb_pool_widen`) raises USB bulk throughput from ~25–31 MB/s to ~94 MB/s.
+   - **Narrowband (`540p60`, `17 MS/s`)**: `hook/hook.c` keeps stock ChFIR enabled as an anti-aliasing filter and runs `IQP_FMT_IQ44_20M` (`IQP_F_HDZ20`), a phase-symmetric 3:2 `shadd16` decimator + saturating 4+4-bit I/Q packer outputting **20.48 MS/s = 20.48 MB/s**.
+   - **Wideband (`720p60`, `540p90`, `1080p30`, `27 MS/s`)**: `hook/hook.c` maps L1C ITCM (`0x71000000`) via unused MPU region `R14` and applies signature-verified, receive-only volatile overrides for `fw 01.00.1600`:
+     - Opens the RX-only RFIC analog baseband LPF (`0x710129c0` → `~33 MHz` / `fc ≈ ±16.5 MHz`, bounds-checked against live `rc_cal`) and bypasses the `±9.5 MHz` RXDFE Channel FIR (`0x71015d44`, `+38.8 dB` at `±11.72 MHz`).
+     - Configures RXDFE's native hardware fractional resampler (`0x71015dbc` → `27000000 Hz`) to deliver exact **27.000 MS/s** straight from hardware (`IQP_F_HDZ27_HW`, zero CP/AP resampling cost), falling back automatically to CP polyphase offload (`IQP_F_HDZ27_CP`) or `30.72 MS/s` (`IQP_F_HDZ30`) if firmware signatures do not match.
+     - Enables RXDFE's hardware `+500 kHz` NCO (`0x71016862`) to center Sparrow2's `X.5 MHz` LO grid onto integer-MHz HDZero channels in hardware (`--nco 0` disables; `--bw 20|27|27cp|30` selects the RF mode for A/B testing).
 
 ## Using it
 

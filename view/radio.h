@@ -15,14 +15,18 @@
 #define RADIO_FLAGS     (IQP_F_CACHED | IQP_F_HOLD | IQP_F_BW(4))
 /* 20 MHz: the ring has twice the words, every fourth is a sample's (iq_pack.h, hook.c) */
 #define RADIO_FLAGS_20  (IQP_F_CACHED | IQP_F_HOLD | IQP_F_BW(5) | IQP_F_STRIDE(4))
-/* HDZero narrowband (540p60, 17 MS/s): bw=5 (30.72 MS/s) 3:2 decimated -> 20.48 MS/s IQ44 */
+/* HDZero narrowband (540p60, 17 MS/s): bw=5 (30.72 MS/s, stock ChFIR AAF) 3:2 decimated -> 20.48 MS/s IQ44 */
 #define RADIO_RATE_HDZ20  20480000u
-#define RADIO_FLAGS_HDZ20 (IQP_F_CACHED | IQP_F_HOLD | IQP_F_BW(5) | IQP_F_HDZ20)
-/* HDZero wideband (27 MS/s): bw=5 tap=1 direct 30.72 MS/s or CP-offloaded 27.00 MS/s IQ44 */
+#define RADIO_FLAGS_HDZ20 (IQP_F_CACHED | IQP_F_HOLD | IQP_F_BW(5) | IQP_F_HDZ20 | IQP_F_NCO_500K)
+/* HDZero wideband (27 MS/s): bw=5 wideband RF (33 MHz analog LPF + ChFIR bypass) + hardware +500 kHz NCO:
+ *   - RADIO_FLAGS_HDZ27_HW: native RXDFE hardware fractional resampler (27.000 MS/s, falls back to CP/30M)
+ *   - RADIO_FLAGS_HDZ27_CP: CP-offloaded polyphase resampler (30.72 -> 27.00 MS/s)
+ *   - RADIO_FLAGS_HDZ30:    direct 30.72 MS/s IQ44 */
 #define RADIO_RATE_HDZ30     30720000u
-#define RADIO_FLAGS_HDZ30    (IQP_F_CACHED | IQP_F_HOLD | IQP_F_BW(5) | IQP_F_HDZ30)
+#define RADIO_FLAGS_HDZ30    (IQP_F_CACHED | IQP_F_HOLD | IQP_F_BW(5) | IQP_F_HDZ30 | IQP_F_WIDE_RF | IQP_F_NCO_500K)
 #define RADIO_RATE_HDZ27     27000000u
-#define RADIO_FLAGS_HDZ27_CP (IQP_F_CACHED | IQP_F_HOLD | IQP_F_BW(5) | IQP_F_HDZ30 | IQP_F_HDZ27_CP)
+#define RADIO_FLAGS_HDZ27_CP (IQP_F_CACHED | IQP_F_HOLD | IQP_F_BW(5) | IQP_F_HDZ30 | IQP_F_HDZ27_CP | IQP_F_WIDE_RF | IQP_F_NCO_500K)
+#define RADIO_FLAGS_HDZ27_HW (IQP_F_CACHED | IQP_F_HOLD | IQP_F_BW(5) | IQP_F_HDZ30 | IQP_F_HDZ27_CP | IQP_F_HDZ27_HW | IQP_F_WIDE_RF | IQP_F_NCO_500K)
 
 typedef struct {
     uint64_t t_us;                      /* when it had arrived */
@@ -36,7 +40,7 @@ typedef struct {
     /* from the radio's reports: samples lost to its ring and to its pauses, pauses, gain changes, the packer's
      * cycles, and how long the stream had been silent when it last broke */
     uint64_t ring_lost, paused, pack_cycles, packed, usb_cycles;
-    uint32_t pauses, gains, silent_ms;
+    uint32_t pauses, gains, silent_ms, hw27;
 } radio_stats_t;
 
 int  radio_open(void);                  /* 0, or -1: no radio, or no hook in it */

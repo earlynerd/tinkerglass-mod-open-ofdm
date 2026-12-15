@@ -1542,9 +1542,11 @@ static void fe_equalize_in(hdz_frontend_t *fe, uint64_t slot) {
     bp += turn_to_ramp_f16(lo_r, lo_i, in->br + lo, in->bi + lo, HDZ_EQ_NB - lo, in->A + in->B * (B0 + lo), in->B);
 #else
     float *o = (float *)in->band;
-    hdz_ramp(fe->cr, fe->ci, HDZ_EQ_NB, in->A + in->B * B0, in->B);
-    turn_to(&in->tr[HDZ_N - lo], &in->ti[HDZ_N - lo], fe->cr, fe->ci, o, lo);
-    turn_to(in->tr, in->ti, &fe->cr[lo], &fe->ci[lo], o + 2 * lo, HDZ_EQ_NB - lo);
+    /* Keep the equalizer's phase ramp off fe->cr/fe->ci, which the tracker thread writes in fe_fft_symbol(). */
+    float eq_cr[HDZ_EQ_NB], eq_ci[HDZ_EQ_NB];
+    hdz_ramp(eq_cr, eq_ci, HDZ_EQ_NB, in->A + in->B * B0, in->B);
+    turn_to(&in->tr[HDZ_N - lo], &in->ti[HDZ_N - lo], eq_cr, eq_ci, o, lo);
+    turn_to(in->tr, in->ti, &eq_cr[lo], &eq_ci[lo], o + 2 * lo, HDZ_EQ_NB - lo);
     float bp = 0.0f;
     for (int bfi = 0; bfi < 2 * HDZ_EQ_NB; bfi++) bp += o[bfi] * o[bfi];
 #endif

@@ -108,21 +108,25 @@ static int run_40m_test(const char *label, const hdz::Mode &tx_mode, hdz_band_t 
     return pass ? 0 : 1;
 }
 
-/* Linear resampler 40 MS/s -> 30.72 MS/s (to simulate Sparrow2 bw=5 DMA ring) */
-static void resample_40_to_3072(const std::vector<int16_t> &in40, std::vector<int16_t> &out3072) {
+/* Linear resampler 40 MS/s -> arbitrary rate (to simulate Sparrow2 RXDFE DMA ring at 30.72 or native 27.00 MS/s) */
+static void resample_40_to_rate(const std::vector<int16_t> &in40, double target_msps, std::vector<int16_t> &out) {
     size_t n_in = in40.size() / 2;
-    size_t n_out = size_t(double(n_in) * 30.72 / 40.0) - 2;
-    out3072.resize(n_out * 2);
-    double step = 40.0 / 30.72;
+    size_t n_out = size_t(double(n_in) * target_msps / 40.0) - 2;
+    out.resize(n_out * 2);
+    double step = 40.0 / target_msps;
     for (size_t i = 0; i < n_out; i++) {
         double pos = double(i) * step;
         size_t idx = size_t(pos);
         double f = pos - double(idx);
         double re = (1.0 - f) * in40[2 * idx]     + f * in40[2 * (idx + 1)];
         double im = (1.0 - f) * in40[2 * idx + 1] + f * in40[2 * (idx + 1) + 1];
-        out3072[2 * i]     = int16_t(std::lround(re));
-        out3072[2 * i + 1] = int16_t(std::lround(im));
+        out[2 * i]     = int16_t(std::lround(re));
+        out[2 * i + 1] = int16_t(std::lround(im));
     }
+}
+
+static void resample_40_to_3072(const std::vector<int16_t> &in40, std::vector<int16_t> &out3072) {
+    resample_40_to_rate(in40, 30.72, out3072);
 }
 
 static int run_sparrow2_iq44_test(const char *label, const hdz::Mode &tx_mode, hdz_band_t band,
@@ -407,6 +411,72 @@ static int run_sparrow2_cp27_test(const char *label, const hdz::Mode &tx_mode, h
     return pass ? 0 : 1;
 }
 
+/* Simulate Sparrow2 native RXDFE 27.000 MS/s hardware resampler (+500 kHz HW NCO centered -> residual VTX CFO only)
+ * -> direct AP IQ44 pack -> 1:1 zero-resample direct_iq44 C11 decoder */
+static int run_sparrow2_hw27_test(const char *label, const hdz::Mode &tx_mode, hdz_band_t band,
+                                   uint8_t exp_status, double cfo_hz, bool mirror_iq = false) {
+    kp::hdztx::Options opt;
+    opt.mode = &tx_mode;
+    opt.offset_hz = cfo_hz;
+    opt.status = exp_status;
+    kp::hdztx::Transmitter tx(opt);
+
+    const size_t n40 = 10000000;
+    std::vector<int16_t> iq40(n40 * 2);
+    tx.next(iq40.data(), nullptr, n40);
+    if (mirror_iq) {
+        for (size_t i = 0; i < n40; i++) iq40[2 * i + 1] = int16_t(-iq40[2 * i + 1]);
+    }
+
+    std::vector<int16_t> iq27;
+    resample_40_to_rate(iq40, 27.0, iq27);
+
+    uint32_t peak = 0;
+    for (size_t i = 0; i < iq27.size(); i += 32) {
+        uint32_t a = uint32_t(std::abs(int(iq27[i])));
+        if (a > peak) peak = a;
+    }
+    uint32_t shift = iqp_pick_shift(IQP_FMT_IQ44_27M, peak, 99u);
+
+    const size_t n27 = iq27.size() / 2;
+    const size_t FR = 16368u;
+    std::vector<uint8_t> packed(n27 + 4);
+    size_t n_packed = 0;
+    for (size_t in = 0; in + FR <= n27; in += FR) {
+        n_packed += hdz_pack_iq44_30m_ref(iq27.data() + 2 * in, FR, uint8_t(shift), packed.data() + n_packed);
+    }
+
+    hdz_frontend_t *fe = hdz_frontend_create(27000000u, 0.0, 8, band);
+    hdz_resampler_t rs;
+    if (!fe || hdz_resampler_init(&rs, 27000000u, 0.0, band) < 0) return 1;
+    if (hdz_frontend_start_thread(fe) < 0) return 1;
+
+    CheckCtx ctx;
+    for (size_t off = 0; off < n_packed;) {
+        size_t n = std::min<size_t>(FR, n_packed - off);
+        hdz_frontend_push_iq44_direct(fe, &rs, packed.data() + off, n, uint8_t(shift), on_frame_check, &ctx);
+        off += n;
+    }
+    hdz_frontend_drain(fe);
+
+    hdz_status_t st;
+    hdz_frontend_status(fe, &st);
+    const hdz_osd_t *osd = hdz_frontend_osd(fe);
+    std::printf("[%s] shift=%u locked=%d conj=%d d=%d cp=%.2f hr=%.2f pil=%.2f mode=%s frames=%llu dropped=%llu evm=%.1fdB osd_pkts=%llu status=0x%02x bar_ok=%d/%d\n",
+                label, shift, st.locked, st.conj, st.acq_d, st.acq_cp, st.acq_hole, st.acq_pil,
+                st.mode ? st.mode->name : "?",
+                (unsigned long long)st.frames, (unsigned long long)st.dropped, st.evm_db,
+                (unsigned long long)osd->packets, osd->have_status ? osd->status[0] : 0,
+                ctx.bar_checks_ok, ctx.frames);
+
+    int pass = (st.locked && st.conj == (mirror_iq ? 1 : 0) && std::abs(st.acq_d) <= 4 &&
+                ctx.frames >= 5 && ctx.bar_checks_ok >= 5 &&
+                osd->have_status && osd->status[0] == exp_status);
+    hdz_resampler_free(&rs);
+    hdz_frontend_destroy(fe);
+    return pass ? 0 : 1;
+}
+
 /* Every channel we offer is one of HDZero's, at its frequency (L5-L8 were once 4 MHz low: ~240 bins, no lock),
  * and every one of HDZero's in the Sparrow2's range is offered. */
 static int check_channels() {
@@ -456,6 +526,10 @@ int main() {
     /* Sparrow2 CP offload (30.72 MS/s -> 27.00 MS/s polyphase + 1:1 bypass) */
     fail |= run_sparrow2_cp27_test("Sparrow2 CP 27.0M 720p60 Wide",           hdz::k720p60, HDZ_BAND_WIDE,   0x99,  -15500.0);
     fail |= run_sparrow2_cp27_test("Sparrow2 CP 27.0M 720p60 -500kHz LO",     hdz::k720p60, HDZ_BAND_WIDE,   0x99, -515500.0);
+    /* Sparrow2 native RXDFE 27.000 MS/s hardware resampler + +500 kHz HW NCO (centered at d ~ 0) */
+    fail |= run_sparrow2_hw27_test("Sparrow2 HW 27.0M 720p60 Wide + NCO",     hdz::k720p60, HDZ_BAND_WIDE,   0x99,  -15500.0);
+    fail |= run_sparrow2_hw27_test("Sparrow2 HW 27.0M 720p60 Mirrored + NCO", hdz::k720p60, HDZ_BAND_WIDE,   0x99,  -15500.0, true);
+    fail |= run_sparrow2_hw27_test("Sparrow2 HW 27.0M 540p90 Wide + NCO",     hdz::k540p90, HDZ_BAND_WIDE,   0xEE,  +12000.0);
     std::printf("RESULT: %s\n", fail ? "FAIL" : "ALL PASS");
     return fail;
 }
