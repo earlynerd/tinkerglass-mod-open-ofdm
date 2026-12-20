@@ -10,6 +10,9 @@
 #define S2_AMT_LITE_VERSION 1u
 #define S2_AMT_LITE_MAILBOX_GLOBAL S2_L1C_DTCM_GLOBAL
 
+/* Optional flag in S2_AMT_LITE_CONFIGURE arg1 (bit 31): select 17.0 MS/s narrowband resampler. */
+#define S2_AMT_LITE_CFG_NARROW (1u << 31)
+
 enum s2_amt_lite_command {
     S2_AMT_LITE_QUERY = 1,
     S2_AMT_LITE_SET_CALIBRATION = 2, /* args: signed reference trim, RC result, 0 */

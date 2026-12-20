@@ -14,7 +14,8 @@
 #define BAND4_LO_MAX_KHZ 5970000u
 #define BAND4_RX_MASK 0x0fu
 #define ADC_CLOCK_HZ 247000000u
-#define RXDFE_RESAMPLER_STEP 0x2497b425u /* 27 MSPS from the 247 MHz, /8 path */
+#define RXDFE_RESAMPLER_STEP     0x2497b425u /* 27 MSPS from the 247 MHz, /8 path */
+#define RXDFE_RESAMPLER_STEP_17M 0x3a1e1e1eu /* 17 MSPS from the 247 MHz, /8 path */
 #define PLL_FRAC_ONE (1u << 21)
 #define PLL_INT_MAX 0x3ffu
 
@@ -46,7 +47,8 @@ static uint32_t nco_step(int32_t offset_hz)
 static uint32_t configure(uint32_t center_khz, uint32_t ant_arg, int32_t gain_db)
 {
     uint32_t ant_mask   = ant_arg & 0xffffu;
-    uint32_t lo_off_khz = (ant_arg >> 16) & 0xffffu;
+    uint32_t narrow     = (ant_arg & S2_AMT_LITE_CFG_NARROW) ? 1u : 0u;
+    uint32_t lo_off_khz = (ant_arg >> 16) & 0x7fffu;
     if (lo_off_khz > 500u) return S2_AMT_LITE_BAD_ARGUMENT;
     uint32_t lo_khz = center_khz + lo_off_khz;
     if (lo_khz < BAND4_LO_MIN_KHZ || lo_khz > BAND4_LO_MAX_KHZ ||
@@ -80,7 +82,7 @@ static uint32_t configure(uint32_t center_khz, uint32_t ant_arg, int32_t gain_db
     tune->pll_integer = divider;
     tune->pll_fraction = frac;
     tune->nco_step = nco_step(((int32_t)lo_khz - (int32_t)center_khz) * 1000);
-    tune->resampler_step = RXDFE_RESAMPLER_STEP;
+    tune->resampler_step = narrow ? RXDFE_RESAMPLER_STEP_17M : RXDFE_RESAMPLER_STEP;
     tune->lpf_cap = cap;
     tune->pll_words[0] = 0x0700u | (divider & 0xffu);
     tune->pll_words[1] = 0x0600u | ((divider >> 8) & 3u) | (((frac >> 16) & 0x3fu) << 2);

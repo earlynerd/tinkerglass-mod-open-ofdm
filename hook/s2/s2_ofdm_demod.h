@@ -262,7 +262,8 @@ struct s2_ofdm_demod {
     uint32_t inv_pp_mask;               /* active_mask for which inv_pp[] is currently cached */
     uint32_t timing_jump_req;           /* 1 when |delta| > S2_DEMOD_MOVE_MAX -> AP triggers CP re-anchor */
     uint32_t fast_reseed_req;           /* 1 after brief-fade pref re-seed or AGC step -> immediate CP rebuild */
-    uint32_t need_rec_build;            /* 1 after >=4 bad syms -> trigger rebuild on 2 consecutive good syms */
+    uint32_t need_rec_build;            /* 1 after >=8 bad syms -> trigger rebuild on 2 consecutive good syms */
+    uint32_t reseed_pending;            /* 1: re-seed pref at existing last_g without faking good=1 */
 
     /* Per-antenna continual pilot phase reference (24 bins) & DC-hole noise variance (up to 4 ants!) */
     float    pref_re[S2_DEMOD_MAX_ANTS][24];
@@ -312,6 +313,7 @@ struct s2_ofdm_demod {
     float    g_baked;
     float    g_frame;                   /* S2_DEMOD_SLIP: slope offset from post-bake slips (rad/bin) */
     float    last_c;
+    float    last_g;
     float    cfo_hz;
     float    timing_err_samps;
     float    drift;
@@ -422,10 +424,14 @@ static inline void s2_ofdm_demod_relock(struct s2_ofdm_demod *d)
     d->w_mean_last    = 0.0f;
     d->level_n        = 0u;
     d->g_frame        = 0.0f;
+    d->last_g         = 0.0f;
     d->sym_t_acc      = 0.0f;
     d->drift          = 0.0f;
     d->cfo_hz          = 0.0f;
     d->timing_jump_req = 0u;
+    d->fast_reseed_req = 0u;
+    d->need_rec_build  = 0u;
+    d->reseed_pending  = 0u;
     for (int a = 0; a < S2_DEMOD_MAX_ANTS; a++) d->noise[a] = -1.0f;
     for (int o = 0; o < 4; o++) d->ph_votes[o] = 0.0f;
     for (int n = 0; n < 112; n++) {
@@ -521,10 +527,12 @@ static inline int s2_ofdm_demod_detect_shift(struct s2_ofdm_demod *d, const int1
     for (int sh = -6; sh <= 6; sh++) {
         float occ = 0.0f, hole = 0.0f;
         int n_occ = 0, n_hole = 0;
-        for (int k = -444; k <= 444; k++) {
+        for (int k = -456; k <= 456; k++) {
             int f = (k + 1 + sh) & 1023;
             if ((unsigned)((f - skip_lo) & 1023) < (unsigned)skip_n) continue;
-            if (k >= -8 && k <= 3) {
+            if (k < -444 || k > 444) {
+                hole += pwr[f]; n_hole++;
+            } else if (k >= -8 && k <= 3) {
                 if (k != 0) { hole += pwr[f]; n_hole++; }
             } else {
                 occ += pwr[f]; n_occ++;
@@ -1648,6 +1656,29 @@ static S2_DEMOD_NOINLINE void s2_ofdm_pil_derot_exact(const float *ur, const flo
     *sum_p2 = p;
 }
 
+/* Tikhonov-regularized continual-pilot weights: equalizes normal ripple without blowing up noise in deep notches */
+static inline void s2_ofdm_recompute_inv_pp(struct s2_ofdm_demod *d, uint32_t act_mask)
+{
+    const int na = d->ants;
+    float pp[24];
+    float sum_pp = 0.0f;
+    for (int i = 0; i < 24; i++) {
+        float p = 0.0f;
+        for (int a = 0; a < na; a++) {
+            if (!(act_mask & (1u << (uint32_t)a))) continue;
+            float pr = d->pref_re[a][i], pi = d->pref_im[a][i];
+            p += pr * pr + pi * pi;
+        }
+        pp[i] = p;
+        sum_pp += p;
+    }
+    const float floor_pp = (sum_pp * (0.25f / 24.0f)) + 1e-30f;
+    for (int i = 0; i < 24; i++) {
+        d->inv_pp[i] = 1.0f / (pp[i] + floor_pp);
+    }
+    d->inv_pp_mask = act_mask;
+}
+
 /*
  * Generalized 1/2/4-antenna Step 1 (per symbol, BEFORE CEVA-XC MRC):
  *   - Reads contiguous CEVA-XC gathered buffers `g_ptrs[0..ants-1]` (64 or 148 bins each)
@@ -1674,123 +1705,166 @@ static S2_DEMOD_NOINLINE void s2_ofdm_demod_pre_mrc_gathered_n(struct s2_ofdm_de
     if (act_mask == 0u) act_mask = all_mask;
     int slip_req = 0;
 
+    int reseeded_now = 0;
     if (!d->have_ref) {
         for (int i = 0; i < 24; i++) {
             float cs = k_s2_pil_w_cs[i], sn = k_s2_pil_w_sn[i];
-            float pp = 0.0f;
             for (int a = 0; a < na; a++) {
                 const int16_t *ga = g_ptrs[a];
                 float r = (float)ga[2 * i] * kS, im = (float)ga[2 * i + 1] * kS;
-                float pr = r * cs - im * sn, pi = r * sn + im * cs;
-                d->pref_re[a][i] = pr;
-                d->pref_im[a][i] = pi;
-                if (act_mask & (1u << (uint32_t)a)) pp += pr * pr + pi * pi;
+                d->pref_re[a][i] = r * cs - im * sn;
+                d->pref_im[a][i] = r * sn + im * cs;
             }
-            d->inv_pp[i] = 1.0f / (pp + 1e-30f);
         }
-        d->inv_pp_mask = act_mask;
-        d->have_ref = 1;
-    } else if (d->inv_pp_mask != act_mask) {
+        s2_ofdm_recompute_inv_pp(d, act_mask);
+        d->have_ref       = 1;
+        d->last_g         = 0.0f;
+        d->reseed_pending = 0u;
+    } else if (d->reseed_pending) {
+        /* Mid-stream slope-preserving reseed (LNA switch or prolonged fade):
+         * derotates by existing d->last_g so g_out never teleports relative to W/CP ring,
+         * and keeps good=0 on this symbol so noise never self-correlates to fake good=1! */
+        static const uint8_t k_rstep[23] = { 3, 2, 4, 1, 2, 0, 6, 1, 1, 2, 2, 7, 4, 6, 1, 6, 1, 4, 0, 1, 5, 2, 2 };
+        const float g_keep = d->last_g;
+        const float dg_r   = wph - g_keep;
+        float u4c, u4s, rc[8], rs[8];
+        s2_sincosf_fast(4.0f * dg_r, &u4s, &u4c);
+        const float u8c = u4c * u4c - u4s * u4s, u8s = 2.0f * u4c * u4s;
+        rc[0] = u8c * u8c - u8s * u8s;  rs[0] = 2.0f * u8c * u8s;
+        rc[1] = rc[0] * rc[0] - rs[0] * rs[0];  rs[1] = 2.0f * rc[0] * rs[0];
+        rc[2] = rc[1] * u8c - rs[1] * u8s;  rs[2] = rc[1] * u8s + rs[1] * u8c;
+        rc[3] = rc[2] * u4c - rs[2] * u4s;  rs[3] = rc[2] * u4s + rs[2] * u4c;
+        rc[4] = rc[1] * rc[0] - rs[1] * rs[0];  rs[4] = rc[1] * rs[0] + rs[1] * rc[0];
+        rc[5] = rc[4] * u4c - rs[4] * u4s;  rs[5] = rc[4] * u4s + rs[4] * u4c;
+        rc[6] = rc[0] * u8c - rs[0] * u8s;  rs[6] = rc[0] * u8s + rs[0] * u8c;
+        const float c64 = rc[1] * rc[1] - rs[1] * rs[1], s64 = 2.0f * rc[1] * rs[1];
+        rc[7] = c64 * rc[4] - s64 * rs[4];  rs[7] = c64 * rs[4] + s64 * rc[4];
+        float cs, sn;
+        s2_sincosf_fast(wph * (-443.0f) - g_keep * (-444.0f), &sn, &cs);
         for (int i = 0; i < 24; i++) {
-            float pp = 0.0f;
             for (int a = 0; a < na; a++) {
-                if (!(act_mask & (1u << (uint32_t)a))) continue;
-                float pr = d->pref_re[a][i], pi = d->pref_im[a][i];
-                pp += pr * pr + pi * pi;
+                const int16_t *ga = g_ptrs[a];
+                float r = (float)ga[2 * i] * kS, im = (float)ga[2 * i + 1] * kS;
+                d->pref_re[a][i] = r * cs - im * sn;
+                d->pref_im[a][i] = r * sn + im * cs;
             }
-            d->inv_pp[i] = 1.0f / (pp + 1e-30f);
+            if (i < 23) {
+                const int t = k_rstep[i];
+                const float nc = cs * rc[t] - sn * rs[t];
+                sn = cs * rs[t] + sn * rc[t];
+                cs = nc;
+            }
         }
-        d->inv_pp_mask = act_mask;
+        s2_ofdm_recompute_inv_pp(d, act_mask);
+        d->reseed_pending = 0u;
+        reseeded_now      = 1;
+    } else if (d->inv_pp_mask != act_mask) {
+        s2_ofdm_recompute_inv_pp(d, act_mask);
     }
 
     /* 1. Continual-pilot correlation: antenna-outer linear reads (3 cache lines/ant, 0 vdiv!) */
-    float zr[24], zi[24];
-    for (int i = 0; i < 24; i++) { zr[i] = 0.0f; zi[i] = 0.0f; }
-    for (int a = 0; a < na; a++) {
-        if (!(act_mask & (1u << (uint32_t)a))) continue;
-        const int16_t *ga = g_ptrs[a];
-        const float *pre_r = d->pref_re[a];
-        const float *pre_i = d->pref_im[a];
+    float c = d->last_c, g = d->last_g;
+    int   good = 0;
+    if (!reseeded_now) {
+        float zr[24], zi[24];
+        for (int i = 0; i < 24; i++) { zr[i] = 0.0f; zi[i] = 0.0f; }
+        for (int a = 0; a < na; a++) {
+            if (!(act_mask & (1u << (uint32_t)a))) continue;
+            const int16_t *ga = g_ptrs[a];
+            const float *pre_r = d->pref_re[a];
+            const float *pre_i = d->pref_im[a];
+#if defined(__clang__)
+#pragma clang loop unroll(disable)
+#endif
+            for (int i = 0; i < 24; i++) {
+                float r  = (float)ga[2 * i], im = (float)ga[2 * i + 1];
+                float pr = pre_r[i],         pi = pre_i[i];
+                zr[i] += r * pr + im * pi;
+                zi[i] += im * pr - r * pi;
+            }
+        }
+        float ur[24], ui[24];
 #if defined(__clang__)
 #pragma clang loop unroll(disable)
 #endif
         for (int i = 0; i < 24; i++) {
-            float r  = (float)ga[2 * i], im = (float)ga[2 * i + 1];
-            float pr = pre_r[i],         pi = pre_i[i];
-            zr[i] += r * pr + im * pi;
-            zi[i] += im * pr - r * pi;
+            float invp = d->inv_pp[i] * kS;
+            float wc = k_s2_pil_w_cs[i] * invp;
+            float ws = k_s2_pil_w_sn[i] * invp;
+            ur[i] = zr[i] * wc - zi[i] * ws;
+            ui[i] = zr[i] * ws + zi[i] * wc;
         }
-    }
-    float ur[24], ui[24];
+
+        float dr = 0.0f, di = 0.0f;
 #if defined(__clang__)
 #pragma clang loop unroll(disable)
 #endif
-    for (int i = 0; i < 24; i++) {
-        float invp = d->inv_pp[i] * kS;
-        float wc = k_s2_pil_w_cs[i] * invp;
-        float ws = k_s2_pil_w_sn[i] * invp;
-        ur[i] = zr[i] * wc - zi[i] * ws;
-        ui[i] = zr[i] * ws + zi[i] * wc;
-    }
-
-    float dr = 0.0f, di = 0.0f;
-#if defined(__clang__)
-#pragma clang loop unroll(disable)
-#endif
-    for (int i = 0; i < 23; i++) {
-        if (i == 11) continue;
-        dr += ur[i + 1] * ur[i] + ui[i + 1] * ui[i];
-        di += ui[i + 1] * ur[i] - ur[i + 1] * ui[i];
-    }
-    float g0_s = s2_atan2f(di, dr) * (22.0f / 776.0f);
-
-    float vr[24], vi[24];
-    float sre = 0.0f, sim = 0.0f, sum_p2 = 0.0f;
-    s2_ofdm_pil_derot_exact(ur, ui, g0_s, vr, vi, &sre, &sim, &sum_p2);
-    float s2   = sre * sre + sim * sim;
-    float c0   = s2_atan2f(sim, sre);
-    int   good = (s2 >= 9.0f * sum_p2 && sum_p2 > 1e-24f) ? 1 : 0;
-
-    float c = c0, g = g0_s;
-    if (good) {
-        float inv_s = 1.0f / (s2_sqrtf(s2) + 1e-30f);
-        float cs0   = sre * inv_s;
-        float sn0   = sim * inv_s;
-        float sa = 0.0f, ska = 0.0f;
-#if defined(__clang__)
-#pragma clang loop unroll(disable)
-#endif
-        for (int i = 0; i < 24; i++) {
-            float wr  = vr[i] * cs0 + vi[i] * sn0;
-            float wi  = vi[i] * cs0 - vr[i] * sn0;
-            float den = wr * wr + 0.28f * wi * wi + 1e-30f;
-            float an  = (wr >= 0.0f) ? ((wi * wr) / den) : s2_copysignf(1.5707963f, wi);
-            sa  += an;
-            ska += (float)k_s2_ofdm_pilots[i] * an;
+        for (int i = 0; i < 23; i++) {
+            if (i == 11) continue;
+            dr += ur[i + 1] * ur[i] + ui[i + 1] * ui[i];
+            di += ui[i + 1] * ur[i] - ur[i + 1] * ui[i];
         }
-        c = c0 + sa * (1.0f / 24.0f);
-        g = g0_s + ska * (1.0f / 1744064.0f);
+        float g0_s = s2_atan2f(di, dr) * (22.0f / 776.0f);
+
+        float vr[24], vi[24];
+        float sre = 0.0f, sim = 0.0f, sum_p2 = 0.0f;
+        s2_ofdm_pil_derot_exact(ur, ui, g0_s, vr, vi, &sre, &sim, &sum_p2);
+        float s2   = sre * sre + sim * sim;
+        float c0   = s2_atan2f(sim, sre);
+        /* 6.0 * sum_p2 ~= coh >= 0.50 (tracks ~3 dB deeper into snow while rejecting >99.7% pure noise) */
+        good = (s2 >= 6.0f * sum_p2 && sum_p2 > 1e-24f) ? 1 : 0;
+
+        c = c0;
+        g = g0_s;
+        if (good) {
+            float inv_s = 1.0f / (s2_sqrtf(s2) + 1e-30f);
+            float cs0   = sre * inv_s;
+            float sn0   = sim * inv_s;
+            /* In-phase amplitude-weighted 2x2 linear regression: suppresses notched & outlier pilots */
+            float s0 = 0.0f, sk = 0.0f, sk2 = 0.0f, sa = 0.0f, ska = 0.0f;
+#if defined(__clang__)
+#pragma clang loop unroll(disable)
+#endif
+            for (int i = 0; i < 24; i++) {
+                float wr  = vr[i] * cs0 + vi[i] * sn0;
+                if (wr <= 0.0f) continue;
+                float wi  = vi[i] * cs0 - vr[i] * sn0;
+                float den = wr * wr + 0.28f * wi * wi + 1e-30f;
+                float an  = (wi * wr) / den;
+                float kf  = (float)k_s2_ofdm_pilots[i];
+                float w   = wr;
+                s0  += w;
+                sk  += w * kf;
+                sk2 += w * kf * kf;
+                sa  += w * an;
+                ska += w * kf * an;
+            }
+            float det = s0 * sk2 - sk * sk;
+            if (det > 1e-12f) {
+                float inv_det = 1.0f / det;
+                c = c0   + (sk2 * sa - sk * ska) * inv_det;
+                g = g0_s + (s0 * ska - sk * sa)  * inv_det;
+            }
+        }
     }
 
     uint32_t prev_bad = d->bad_streak;
     int was_good = (prev_bad == 0u) ? 1 : 0;
     d->bad_streak = good ? 0u : (prev_bad + 1u);
-    /* Re-seed pref in-place after brief 0.31 ms null (8 bad syms, without dropping frame!);
-     * require 2 consecutive good symbols after a fade to trigger recovery CP rebuild (immune to
-     * single-symbol noise false positives!), and only flag lost_ref after 3.75 ms (96 bad syms). */
-    if (good && was_good && d->need_rec_build) {
-        d->need_rec_build = 0u;
-        if (d->weights_valid) d->fast_reseed_req = 1u;
-    } else if (d->bad_streak == 4u && d->weights_valid) {
-        d->need_rec_build = 1u;
-    } else if (d->bad_streak == 8u) {
-        d->have_ref = 0;
-        if (d->weights_valid) d->fast_reseed_req = 1u;
-    } else if (d->bad_streak > 8u && ((d->bad_streak & 31u) == 8u)) {
-        d->have_ref = 0;
+    /* Hold intact pref across brief fades (<0.6 ms) so recovery is instant with zero 28-sym glitch!
+     * After >=16 bad syms, periodically re-seed pref at g_keep (without faking good=1 so bad_streak
+     * keeps advancing on pure noise) and flag lost_ref only after 15 ms (384 bad syms). */
+    if (good && d->need_rec_build) {
+        d->need_rec_build--;
+        if (d->need_rec_build == 0u && d->weights_valid) d->fast_reseed_req = 1u;
+    } else if (d->bad_streak == 8u && d->weights_valid) {
+        d->need_rec_build = 4u;
+    } else if (d->bad_streak >= 16u && (d->bad_streak & 15u) == 0u) {
+        d->reseed_pending = 1u;
     }
-    if (d->bad_streak == 96u) { d->lost_ref = 1u; }
+    if (d->bad_streak == 384u) { d->lost_ref = 1u; }
     if (good) {
+        d->last_g = g;
         float delta = g * (1024.0f / 6.283185307f);
         d->timing_err_samps = delta;
         /* Stage D0.4 MOVE_MAX = 6.0 gap guard: large post-gap jump triggers immediate CP re-anchor */
@@ -1845,18 +1919,13 @@ static S2_DEMOD_NOINLINE void s2_ofdm_demod_pre_mrc_gathered_n(struct s2_ofdm_de
 #pragma clang loop unroll(disable)
 #endif
         for (int i = 0; i < 24; i++) {
-            float pp = 0.0f;
             for (int a = 0; a < na; a++) {
                 const int16_t *ga = g_ptrs[a];
                 float r = (float)ga[2 * i] * kS, im = (float)ga[2 * i + 1] * kS;
                 float er = r * cs - im * sn, ei = r * sn + im * cs;
-                float pr = d->pref_re[a][i] + (er - d->pref_re[a][i]) * alpha;
-                float pi = d->pref_im[a][i] + (ei - d->pref_im[a][i]) * alpha;
-                d->pref_re[a][i] = pr;
-                d->pref_im[a][i] = pi;
-                if (act_mask & (1u << (uint32_t)a)) pp += pr * pr + pi * pi;
+                d->pref_re[a][i] += (er - d->pref_re[a][i]) * alpha;
+                d->pref_im[a][i] += (ei - d->pref_im[a][i]) * alpha;
             }
-            d->inv_pp[i] = 1.0f / (pp + 1e-30f);
             if (i < 23) {
                 const int t = k_pstep[i];
                 const float nc = cs * rc[t] - sn * rs[t];
@@ -1864,7 +1933,7 @@ static S2_DEMOD_NOINLINE void s2_ofdm_demod_pre_mrc_gathered_n(struct s2_ofdm_de
                 cs = nc;
             }
         }
-        d->inv_pp_mask = act_mask;
+        s2_ofdm_recompute_inv_pp(d, act_mask);
     }
 
     /* 2. DC-hole noise variance across contiguous g[24..34] using 1-cycle SMUAD */
@@ -2084,10 +2153,10 @@ static S2_DEMOD_NOINLINE void s2_ofdm_demod_prep_slice_dg(struct s2_ofdm_demod *
         }
     }
 
-    /* 1. Vote half-band 180-deg sign on 24 continual pilots z_post[0..23] using exact slope-corrected pair rot! */
+    /* 1. Soft amplitude-weighted half-band 180-deg sign vote on 24 continual pilots z_post[0..23] */
     int32_t sgn_h[2] = { 1, 1 };
     for (int half = 0; half < 2; half++) {
-        int vote = 0;
+        int64_t vote = 0LL;
         for (int i = half * 12; i < half * 12 + 12; i++) {
             uint32_t f = (uint32_t)((k_s2_ofdm_pilots[i] + 1 + sh) & 1023);
             int32_t cr, ci;
@@ -2103,9 +2172,9 @@ static S2_DEMOD_NOINLINE void s2_ofdm_demod_prep_slice_dg(struct s2_ofdm_demod *
             int32_t zr = z_post[2 * i];
             int32_t zi = z_post[2 * i + 1];
             int32_t re = zr * cr - zi * ci;
-            vote += (int)k_s2_ofdm_pilot_signs[i] * ((re > 0) ? 1 : -1);
+            vote += (int64_t)k_s2_ofdm_pilot_signs[i] * (int64_t)re;
         }
-        sgn_h[half] = (vote < 0) ? -1 : 1;
+        sgn_h[half] = (vote < 0LL) ? -1 : 1;
     }
 
     /* Bootstrap smoothed RMS on sym 0..1 from the sampled data bins (Q8 units, matches pow_avg) */

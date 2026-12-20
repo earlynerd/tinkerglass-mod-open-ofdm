@@ -46,9 +46,33 @@
 #define S2_AGC_LNA_CD_TICKS 48u   /* 48 * 1.25 ms = 60 ms LNA cooldown */
 #define S2_AGC_SETTLE_TICKS 32u   /* 32 * 1.25 ms = 40 ms SPI settle hold (zero ping-pong!) */
 
-/* CP coherence threshold in Q10 (380/1024 ~= 0.371, >5.5 sigma above 128-tap thermal noise):
- * locks real OpenOFDM signals down to ~0 dB SNR while completely blocking false noise slips/CFO */
-#define S2_CP_COH_LOCK_Q10  380u
+/* 4x8-bit RXDFE AGC scaling: maps int8 [13..37] LSB (target ~23 LSB, D0.2 linear sweet spot,
+ * panic >= 90 LSB, hard >= 108 LSB, rail +-127) onto the 280 / 1450 16-bit AGC curve. */
+#define S2_AGC_8B_RMS_MUL   12u
+#define S2_AGC_8B_PK_MUL    16u
+#define S2_AGC_8B_OVER_LO   90u
+#define S2_AGC_8B_OVER_HI   108u
+
+/* Minimum active RMS gate for CP acquire/track (8-bit +45 dB room noise floor is ~2.5-4.0 LSB!) */
+#define S2_FE_MIN_RMS_8B    2u
+#define S2_FE_MIN_RMS_16B   15u
+
+/* CP coherence thresholds in Q10 (multi-antenna coherent CP sum scales noise std by 1/sqrt(n_ants)):
+ * defaults match 4-ant lock/acq; helper functions raise thresholds automatically for 1- or 2-ant. */
+#define S2_CP_COH_LOCK_Q10  260u
+#define S2_CP_COH_ACQ_Q10   380u
+
+static inline uint32_t s2_cp_coh_lock_thr(uint32_t n_ants)
+{
+    if (n_ants >= 3u) return S2_CP_COH_LOCK_Q10;
+    return (n_ants == 2u) ? 300u : 360u;
+}
+
+static inline uint32_t s2_cp_coh_acq_thr(uint32_t n_ants)
+{
+    if (n_ants >= 3u) return S2_CP_COH_ACQ_Q10;
+    return (n_ants == 2u) ? 440u : 520u;
+}
 
 struct s2_agc_ch {
     int32_t  gain_db;
@@ -625,6 +649,35 @@ static inline uint32_t s2_auto_fe_best_ant(const struct s2_auto_fe *fe, uint32_t
     return aw;
 }
 
+/* Return bitmask of active non-clipped antennas for multi-antenna CP correlation (bits 0..3 in 4x8b, 0..1 in 2x16b) */
+static inline uint32_t s2_auto_fe_cp_ant_mask(const struct s2_auto_fe *fe, uint32_t *out_n_ants,
+                                              uint32_t *out_max_rms)
+{
+    uint32_t mask = 0u, n = 0u, max_r = 0u;
+    if (fe->fmt_4x8b) {
+        const uint32_t rms[4] = { fe->rms_a0, fe->rms_a1, fe->rms_a2, fe->rms_a3 };
+        mask = 0x0fu & ~fe->clip_mask;
+        if (mask == 0u) mask = 0x0fu;
+        for (uint32_t a = 0u; a < 4u; a++) {
+            if (!(mask & (1u << a))) continue;
+            n++;
+            if (rms[a] > max_r) max_r = rms[a];
+        }
+    } else {
+        uint32_t all = 0u;
+        if (fe->ant_mask & 0x04u) all |= 1u;
+        if (fe->ant_mask & 0x08u) all |= 2u;
+        if (all == 0u) all = 1u;
+        mask = all & ~fe->clip_mask;
+        if (mask == 0u) mask = all;
+        if (mask & 1u) { n++; if (fe->rms_a2 > max_r) max_r = fe->rms_a2; }
+        if (mask & 2u) { n++; if (fe->rms_a3 > max_r) max_r = fe->rms_a3; }
+    }
+    if (out_n_ants)  *out_n_ants  = n;
+    if (out_max_rms) *out_max_rms = max_r;
+    return mask;
+}
+
 /* Per-antenna clipping exclusion with hysteresis:
  * exclude when clip_pct >= 50% AND another active chain has >= 1/64 power (rms*8 >= max_rms);
  * re-admit once clip_pct < 25%. Never excludes all active chains. */
@@ -695,7 +748,7 @@ static inline void s2_auto_fe_measure_rms(struct s2_auto_fe *fe, uint32_t ring_b
                 uint32_t ai = s2_abs32(iv[a]), aq = s2_abs32(qv[a]);
                 uint32_t m  = (ai > aq) ? ai : aq;
                 if (m > pk[a]) pk[a] = m;
-                if (m >= 60u) ov[a] += 1u + ((m >= 74u) ? 0x10000u : 0u);
+                if (m >= S2_AGC_8B_OVER_LO) ov[a] += 1u + ((m >= S2_AGC_8B_OVER_HI) ? 0x10000u : 0u);
                 if (m >= 120u) cl[a]++;
                 si[a] += (iv[a] << 1) + 1;
                 sq[a] += (qv[a] << 1) + 1;
@@ -796,11 +849,10 @@ static inline void s2_auto_fe_measure_rms(struct s2_auto_fe *fe, uint32_t ring_b
 }
 
 /*
- * Fast 4-symbol even-strided CP-boundary acquisition (<0.18 ms on CM7 @ 416 MHz).
- * Expects RXDFE ring to hold >= 5 * 1056 = 5,280 samples ahead of `base_samp`.
- * Locks `*rd_samp` to the exact even-aligned OpenOFDM symbol boundary, advances `*rd_samp`
- * by exact multiples of 1056 so it sits cleanly behind live `wr_samp` (zero overrun!),
- * and snaps live RXDFE NCO when CP coherence >= 420/1024 and active RMS >= 35 LSB.
+ * Fast 4-symbol even-strided multi-antenna CP-boundary acquisition (<0.22 ms on CM7 @ 416 MHz).
+ * Sums phase-invariant lag-1024 CP products across all active non-clipped antennas (+3..+6 dB SNR!),
+ * locks `*rd_samp` to the exact even-aligned OpenOFDM symbol boundary, advances `*rd_samp` by exact
+ * multiples of 1056 behind live `wr_samp`, and snaps initial CFO when coherence passes threshold.
  */
 static inline int s2_auto_cp_acquire(struct s2_auto_fe *fe, uint32_t ring_base,
                                      uint32_t ring_mask, uint32_t base_samp,
@@ -808,9 +860,8 @@ static inline int s2_auto_cp_acquire(struct s2_auto_fe *fe, uint32_t ring_base,
 {
     s2_auto_fe_measure_rms(fe, ring_base, ring_mask, base_samp, 4u * S2_OFDM_TSYM);
 
-    /* Choose strongest active non-clipped antenna */
-    uint32_t active_rms = 0u;
-    uint32_t aw = s2_auto_fe_best_ant(fe, &active_rms);
+    uint32_t n_cp_ants = 1u, active_rms = 0u;
+    const uint32_t cp_mask = s2_auto_fe_cp_ant_mask(fe, &n_cp_ants, &active_rms);
 
     for (uint32_t j = 0u; j < S2_OFDM_HALF_TSYM; j++) {
         g_s2_fe_fold_re[j] = 0;
@@ -819,20 +870,103 @@ static inline int s2_auto_cp_acquire(struct s2_auto_fe *fe, uint32_t ring_base,
     }
 
     const volatile uint32_t *ring = (const volatile uint32_t *)(uintptr_t)ring_base;
-    const int32_t mi = fe->dc_i[aw], mq = fe->dc_q[aw];
-    for (uint32_t sym = 0u; sym < 4u; sym++) {
-        uint32_t sbase = base_samp + sym * S2_OFDM_TSYM;
-        for (uint32_t j = 0u; j < S2_OFDM_HALF_TSYM; j++) {
-            uint32_t m    = j << 1;
-            uint32_t idx0 = (sbase + m) & ring_mask;
-            uint32_t idx1 = (sbase + m + S2_OFDM_NFFT) & ring_mask;
-            int32_t a0, b0, a1, b1;
-            s2_ring_read_iq(ring, idx0, fe->fmt_4x8b, aw, &a0, &b0);
-            s2_ring_read_iq(ring, idx1, fe->fmt_4x8b, aw, &a1, &b1);
-            a0 -= mi; b0 -= mq; a1 -= mi; b1 -= mq;
-            g_s2_fe_fold_re[j] += (a0 * a1 + b0 * b1);
-            g_s2_fe_fold_im[j] += (a0 * b1 - b0 * a1);
-            g_s2_fe_fold_en[j] += (a0 * a0 + b0 * b0 + a1 * a1 + b1 * b1) >> 1;
+    if (fe->fmt_4x8b) {
+        const int32_t mi0 = fe->dc_i[0], mq0 = fe->dc_q[0];
+        const int32_t mi1 = fe->dc_i[1], mq1 = fe->dc_q[1];
+        const int32_t mi2 = fe->dc_i[2], mq2 = fe->dc_q[2];
+        const int32_t mi3 = fe->dc_i[3], mq3 = fe->dc_q[3];
+        for (uint32_t sym = 0u; sym < 4u; sym++) {
+            uint32_t sbase = base_samp + sym * S2_OFDM_TSYM;
+            for (uint32_t j = 0u; j < S2_OFDM_HALF_TSYM; j++) {
+                uint32_t m    = j << 1;
+                uint32_t idx0 = (sbase + m) & ring_mask;
+                uint32_t idx1 = (sbase + m + S2_OFDM_NFFT) & ring_mask;
+                int32_t re = 0, im = 0, en = 0;
+                if (cp_mask & 0x03u) {
+                    uint32_t w0 = ring[(idx0 << 1) + 0u];
+                    uint32_t w1 = ring[(idx1 << 1) + 0u];
+                    if (cp_mask & 0x01u) {
+                        int32_t a0 = ((int32_t)(int8_t)(w0 & 0xffu) << 1) + 1 - mi0;
+                        int32_t b0 = ((int32_t)(int8_t)((w0 >> 8) & 0xffu) << 1) + 1 - mq0;
+                        int32_t a1 = ((int32_t)(int8_t)(w1 & 0xffu) << 1) + 1 - mi0;
+                        int32_t b1 = ((int32_t)(int8_t)((w1 >> 8) & 0xffu) << 1) + 1 - mq0;
+                        re += a0 * a1 + b0 * b1;
+                        im += a0 * b1 - b0 * a1;
+                        en += (a0 * a0 + b0 * b0 + a1 * a1 + b1 * b1) >> 1;
+                    }
+                    if (cp_mask & 0x02u) {
+                        int32_t a0 = ((int32_t)(int8_t)((w0 >> 16) & 0xffu) << 1) + 1 - mi1;
+                        int32_t b0 = ((int32_t)(int8_t)((w0 >> 24) & 0xffu) << 1) + 1 - mq1;
+                        int32_t a1 = ((int32_t)(int8_t)((w1 >> 16) & 0xffu) << 1) + 1 - mi1;
+                        int32_t b1 = ((int32_t)(int8_t)((w1 >> 24) & 0xffu) << 1) + 1 - mq1;
+                        re += a0 * a1 + b0 * b1;
+                        im += a0 * b1 - b0 * a1;
+                        en += (a0 * a0 + b0 * b0 + a1 * a1 + b1 * b1) >> 1;
+                    }
+                }
+                if (cp_mask & 0x0cu) {
+                    uint32_t w0 = ring[(idx0 << 1) + 1u];
+                    uint32_t w1 = ring[(idx1 << 1) + 1u];
+                    if (cp_mask & 0x04u) {
+                        int32_t a0 = ((int32_t)(int8_t)(w0 & 0xffu) << 1) + 1 - mi2;
+                        int32_t b0 = ((int32_t)(int8_t)((w0 >> 8) & 0xffu) << 1) + 1 - mq2;
+                        int32_t a1 = ((int32_t)(int8_t)(w1 & 0xffu) << 1) + 1 - mi2;
+                        int32_t b1 = ((int32_t)(int8_t)((w1 >> 8) & 0xffu) << 1) + 1 - mq2;
+                        re += a0 * a1 + b0 * b1;
+                        im += a0 * b1 - b0 * a1;
+                        en += (a0 * a0 + b0 * b0 + a1 * a1 + b1 * b1) >> 1;
+                    }
+                    if (cp_mask & 0x08u) {
+                        int32_t a0 = ((int32_t)(int8_t)((w0 >> 16) & 0xffu) << 1) + 1 - mi3;
+                        int32_t b0 = ((int32_t)(int8_t)((w0 >> 24) & 0xffu) << 1) + 1 - mq3;
+                        int32_t a1 = ((int32_t)(int8_t)((w1 >> 16) & 0xffu) << 1) + 1 - mi3;
+                        int32_t b1 = ((int32_t)(int8_t)((w1 >> 24) & 0xffu) << 1) + 1 - mq3;
+                        re += a0 * a1 + b0 * b1;
+                        im += a0 * b1 - b0 * a1;
+                        en += (a0 * a0 + b0 * b0 + a1 * a1 + b1 * b1) >> 1;
+                    }
+                }
+                g_s2_fe_fold_re[j] += re;
+                g_s2_fe_fold_im[j] += im;
+                g_s2_fe_fold_en[j] += en;
+            }
+        }
+    } else {
+        const int32_t mi0 = fe->dc_i[0], mq0 = fe->dc_q[0];
+        const int32_t mi1 = fe->dc_i[1], mq1 = fe->dc_q[1];
+        for (uint32_t sym = 0u; sym < 4u; sym++) {
+            uint32_t sbase = base_samp + sym * S2_OFDM_TSYM;
+            for (uint32_t j = 0u; j < S2_OFDM_HALF_TSYM; j++) {
+                uint32_t m    = j << 1;
+                uint32_t idx0 = (sbase + m) & ring_mask;
+                uint32_t idx1 = (sbase + m + S2_OFDM_NFFT) & ring_mask;
+                int32_t re = 0, im = 0, en = 0;
+                if (cp_mask & 0x01u) {
+                    uint32_t w0 = ring[(idx0 << 1) + 0u];
+                    uint32_t w1 = ring[(idx1 << 1) + 0u];
+                    int32_t a0 = (int32_t)(int16_t)(w0 & 0xffffu) - mi0;
+                    int32_t b0 = (int32_t)(int16_t)(w0 >> 16) - mq0;
+                    int32_t a1 = (int32_t)(int16_t)(w1 & 0xffffu) - mi0;
+                    int32_t b1 = (int32_t)(int16_t)(w1 >> 16) - mq0;
+                    re += a0 * a1 + b0 * b1;
+                    im += a0 * b1 - b0 * a1;
+                    en += (a0 * a0 + b0 * b0 + a1 * a1 + b1 * b1) >> 1;
+                }
+                if (cp_mask & 0x02u) {
+                    uint32_t w0 = ring[(idx0 << 1) + 1u];
+                    uint32_t w1 = ring[(idx1 << 1) + 1u];
+                    int32_t a0 = (int32_t)(int16_t)(w0 & 0xffffu) - mi1;
+                    int32_t b0 = (int32_t)(int16_t)(w0 >> 16) - mq1;
+                    int32_t a1 = (int32_t)(int16_t)(w1 & 0xffffu) - mi1;
+                    int32_t b1 = (int32_t)(int16_t)(w1 >> 16) - mq1;
+                    re += a0 * a1 + b0 * b1;
+                    im += a0 * b1 - b0 * a1;
+                    en += (a0 * a0 + b0 * b0 + a1 * a1 + b1 * b1) >> 1;
+                }
+                g_s2_fe_fold_re[j] += re;
+                g_s2_fe_fold_im[j] += im;
+                g_s2_fe_fold_en[j] += en;
+            }
         }
     }
 
@@ -848,13 +982,13 @@ static inline int s2_auto_cp_acquire(struct s2_auto_fe *fe, uint32_t ring_base,
     int64_t  best_re  = 0LL, best_im = 0LL, best_en = 1LL;
     uint32_t best_off = 0u;
     for (uint32_t j = 0u; j < S2_OFDM_HALF_TSYM; j++) {
-        int64_t sr_s = sr >> 4, si_s = si >> 4;
+        int64_t sr_s = sr >> 5, si_s = si >> 5;
         uint64_t m2 = (uint64_t)(sr_s * sr_s + si_s * si_s);
         if (m2 > best_m2) {
             best_m2  = m2;
             best_re  = sr;
             best_im  = si;
-            best_en  = (se > 16LL) ? (se >> 4) : 1LL;
+            best_en  = (se > 32LL) ? (se >> 5) : 1LL;
             best_off = j << 1;
         }
         uint32_t add_j = j + S2_OFDM_HALF_CP;
@@ -869,9 +1003,9 @@ static inline int s2_auto_cp_acquire(struct s2_auto_fe *fe, uint32_t ring_base,
     if (coh_q10 > 1024u) coh_q10 = 1024u;
     fe->cp_coh_q10 = coh_q10;
 
-    /* Require coh in [540..1022]/1024 (>7 sigma above noise; high-SNR bench OFDM reaches ~990..1015!) */
-    uint32_t min_rms = fe->fmt_4x8b ? 5u : 35u;
-    if (coh_q10 >= 540u && coh_q10 <= 1022u && active_rms >= min_rms) {
+    uint32_t min_rms = fe->fmt_4x8b ? S2_FE_MIN_RMS_8B : S2_FE_MIN_RMS_16B;
+    uint32_t acq_thr = s2_cp_coh_acq_thr(n_cp_ants);
+    if (coh_q10 >= acq_thr && coh_q10 <= 1022u && active_rms >= min_rms) {
         uint32_t locked = (base_samp + best_off) & ring_mask;
         /* Sample fresh live RXDFE write pointer right AFTER acquire loop and advance `locked`
          * by exact multiples of T_SYM=1056 so lag stays cleanly <= 4 * T_SYM (zero overrun!). */
@@ -904,26 +1038,101 @@ static inline int s2_auto_cp_acquire(struct s2_auto_fe *fe, uint32_t ring_base,
     return 0;
 }
 
-/* Evaluate one CP correlation tap at `delta` (-6, 0, +6) across 4 symbols x 16 even CP taps */
+/* Evaluate one multi-antenna CP correlation tap at `delta` (-6, 0, +6) across 4 symbols x 16 even taps */
 static inline void s2_cp_tap_corr(const volatile uint32_t *ring, uint32_t ring_mask,
-                                  uint32_t chunk_start, uint32_t fmt_4x8b, uint32_t aw,
-                                  int32_t mi, int32_t mq, int32_t delta,
+                                  uint32_t chunk_start, const struct s2_auto_fe *fe,
+                                  uint32_t cp_mask, int32_t delta,
                                   int64_t *out_re, int64_t *out_im, uint64_t *out_en)
 {
     int64_t sr = 0LL, si = 0LL;
     uint64_t se = 0ULL;
-    for (uint32_t s = 0u; s < 32u; s += 8u) {
-        uint32_t sbase = (uint32_t)((int32_t)(chunk_start + s * S2_OFDM_TSYM) + delta);
-        for (uint32_t k = 0u; k < S2_OFDM_CP; k += 2u) {
-            uint32_t idx0 = (sbase + k) & ring_mask;
-            uint32_t idx1 = (sbase + k + S2_OFDM_NFFT) & ring_mask;
-            int32_t a0, b0, a1, b1;
-            s2_ring_read_iq(ring, idx0, fmt_4x8b, aw, &a0, &b0);
-            s2_ring_read_iq(ring, idx1, fmt_4x8b, aw, &a1, &b1);
-            a0 -= mi; b0 -= mq; a1 -= mi; b1 -= mq;
-            sr += (int64_t)(a0 * a1 + b0 * b1);
-            si += (int64_t)(a0 * b1 - b0 * a1);
-            se += (uint64_t)(int64_t)(a0 * a0 + b0 * b0 + a1 * a1 + b1 * b1) >> 1;
+    if (fe->fmt_4x8b) {
+        const int32_t mi0 = fe->dc_i[0], mq0 = fe->dc_q[0];
+        const int32_t mi1 = fe->dc_i[1], mq1 = fe->dc_q[1];
+        const int32_t mi2 = fe->dc_i[2], mq2 = fe->dc_q[2];
+        const int32_t mi3 = fe->dc_i[3], mq3 = fe->dc_q[3];
+        for (uint32_t s = 0u; s < 32u; s += 8u) {
+            uint32_t sbase = (uint32_t)((int32_t)(chunk_start + s * S2_OFDM_TSYM) + delta);
+            for (uint32_t k = 0u; k < S2_OFDM_CP; k += 2u) {
+                uint32_t idx0 = (sbase + k) & ring_mask;
+                uint32_t idx1 = (sbase + k + S2_OFDM_NFFT) & ring_mask;
+                if (cp_mask & 0x03u) {
+                    uint32_t w0 = ring[(idx0 << 1) + 0u];
+                    uint32_t w1 = ring[(idx1 << 1) + 0u];
+                    if (cp_mask & 0x01u) {
+                        int32_t a0 = ((int32_t)(int8_t)(w0 & 0xffu) << 1) + 1 - mi0;
+                        int32_t b0 = ((int32_t)(int8_t)((w0 >> 8) & 0xffu) << 1) + 1 - mq0;
+                        int32_t a1 = ((int32_t)(int8_t)(w1 & 0xffu) << 1) + 1 - mi0;
+                        int32_t b1 = ((int32_t)(int8_t)((w1 >> 8) & 0xffu) << 1) + 1 - mq0;
+                        sr += (int64_t)(a0 * a1 + b0 * b1);
+                        si += (int64_t)(a0 * b1 - b0 * a1);
+                        se += (uint64_t)(int64_t)(a0 * a0 + b0 * b0 + a1 * a1 + b1 * b1) >> 1;
+                    }
+                    if (cp_mask & 0x02u) {
+                        int32_t a0 = ((int32_t)(int8_t)((w0 >> 16) & 0xffu) << 1) + 1 - mi1;
+                        int32_t b0 = ((int32_t)(int8_t)((w0 >> 24) & 0xffu) << 1) + 1 - mq1;
+                        int32_t a1 = ((int32_t)(int8_t)((w1 >> 16) & 0xffu) << 1) + 1 - mi1;
+                        int32_t b1 = ((int32_t)(int8_t)((w1 >> 24) & 0xffu) << 1) + 1 - mq1;
+                        sr += (int64_t)(a0 * a1 + b0 * b1);
+                        si += (int64_t)(a0 * b1 - b0 * a1);
+                        se += (uint64_t)(int64_t)(a0 * a0 + b0 * b0 + a1 * a1 + b1 * b1) >> 1;
+                    }
+                }
+                if (cp_mask & 0x0cu) {
+                    uint32_t w0 = ring[(idx0 << 1) + 1u];
+                    uint32_t w1 = ring[(idx1 << 1) + 1u];
+                    if (cp_mask & 0x04u) {
+                        int32_t a0 = ((int32_t)(int8_t)(w0 & 0xffu) << 1) + 1 - mi2;
+                        int32_t b0 = ((int32_t)(int8_t)((w0 >> 8) & 0xffu) << 1) + 1 - mq2;
+                        int32_t a1 = ((int32_t)(int8_t)(w1 & 0xffu) << 1) + 1 - mi2;
+                        int32_t b1 = ((int32_t)(int8_t)((w1 >> 8) & 0xffu) << 1) + 1 - mq2;
+                        sr += (int64_t)(a0 * a1 + b0 * b1);
+                        si += (int64_t)(a0 * b1 - b0 * a1);
+                        se += (uint64_t)(int64_t)(a0 * a0 + b0 * b0 + a1 * a1 + b1 * b1) >> 1;
+                    }
+                    if (cp_mask & 0x08u) {
+                        int32_t a0 = ((int32_t)(int8_t)((w0 >> 16) & 0xffu) << 1) + 1 - mi3;
+                        int32_t b0 = ((int32_t)(int8_t)((w0 >> 24) & 0xffu) << 1) + 1 - mq3;
+                        int32_t a1 = ((int32_t)(int8_t)((w1 >> 16) & 0xffu) << 1) + 1 - mi3;
+                        int32_t b1 = ((int32_t)(int8_t)((w1 >> 24) & 0xffu) << 1) + 1 - mq3;
+                        sr += (int64_t)(a0 * a1 + b0 * b1);
+                        si += (int64_t)(a0 * b1 - b0 * a1);
+                        se += (uint64_t)(int64_t)(a0 * a0 + b0 * b0 + a1 * a1 + b1 * b1) >> 1;
+                    }
+                }
+            }
+        }
+    } else {
+        const int32_t mi0 = fe->dc_i[0], mq0 = fe->dc_q[0];
+        const int32_t mi1 = fe->dc_i[1], mq1 = fe->dc_q[1];
+        for (uint32_t s = 0u; s < 32u; s += 8u) {
+            uint32_t sbase = (uint32_t)((int32_t)(chunk_start + s * S2_OFDM_TSYM) + delta);
+            for (uint32_t k = 0u; k < S2_OFDM_CP; k += 2u) {
+                uint32_t idx0 = (sbase + k) & ring_mask;
+                uint32_t idx1 = (sbase + k + S2_OFDM_NFFT) & ring_mask;
+                if (cp_mask & 0x01u) {
+                    uint32_t w0 = ring[(idx0 << 1) + 0u];
+                    uint32_t w1 = ring[(idx1 << 1) + 0u];
+                    int32_t a0 = (int32_t)(int16_t)(w0 & 0xffffu) - mi0;
+                    int32_t b0 = (int32_t)(int16_t)(w0 >> 16) - mq0;
+                    int32_t a1 = (int32_t)(int16_t)(w1 & 0xffffu) - mi0;
+                    int32_t b1 = (int32_t)(int16_t)(w1 >> 16) - mq0;
+                    sr += (int64_t)(a0 * a1 + b0 * b1);
+                    si += (int64_t)(a0 * b1 - b0 * a1);
+                    se += (uint64_t)(int64_t)(a0 * a0 + b0 * b0 + a1 * a1 + b1 * b1) >> 1;
+                }
+                if (cp_mask & 0x02u) {
+                    uint32_t w0 = ring[(idx0 << 1) + 1u];
+                    uint32_t w1 = ring[(idx1 << 1) + 1u];
+                    int32_t a0 = (int32_t)(int16_t)(w0 & 0xffffu) - mi1;
+                    int32_t b0 = (int32_t)(int16_t)(w0 >> 16) - mq1;
+                    int32_t a1 = (int32_t)(int16_t)(w1 & 0xffffu) - mi1;
+                    int32_t b1 = (int32_t)(int16_t)(w1 >> 16) - mq1;
+                    sr += (int64_t)(a0 * a1 + b0 * b1);
+                    si += (int64_t)(a0 * b1 - b0 * a1);
+                    se += (uint64_t)(int64_t)(a0 * a0 + b0 * b0 + a1 * a1 + b1 * b1) >> 1;
+                }
+            }
         }
     }
     *out_re = sr;
@@ -964,9 +1173,9 @@ static inline void s2_auto_fe_tick(struct s2_auto_fe *fe, uint32_t ring_base, ui
             if ((ov[a] & 0xffffu) > ov_lo) ov_lo = ov[a] & 0xffffu;
             if ((ov[a] >> 16) > ov_hi)     ov_hi = ov[a] >> 16;
         }
-        /* Map int8 [8..22] LSB linear RFIC sweet spot (target 14, panic >= 60) onto 280 / 1450 AGC curve */
-        rms_ctl *= 20u;
-        pk_ctl  *= 24u;
+        /* Map int8 [13..37] LSB linear RFIC sweet spot (target ~23, panic >= 90) onto 280 / 1450 AGC curve */
+        rms_ctl *= S2_AGC_8B_RMS_MUL;
+        pk_ctl  *= S2_AGC_8B_PK_MUL;
     } else {
         if (fe->ant_mask & 0x04u) {
             if (fe->rms_a2 > rms_ctl) rms_ctl = fe->rms_a2;
@@ -997,21 +1206,20 @@ static inline void s2_auto_fe_tick(struct s2_auto_fe *fe, uint32_t ring_base, ui
         }
     }
 
-    /* 2. Early (-6) / On-Time (0) / Late (+6) CP timing & fine-CFO tracker on strongest active antenna */
-    uint32_t active_rms = 0u;
-    uint32_t aw = s2_auto_fe_best_ant(fe, &active_rms);
+    /* 2. Early (-6) / On-Time (0) / Late (+6) multi-antenna CP timing & fine-CFO tracker */
+    uint32_t n_cp_ants = 1u, active_rms = 0u;
+    const uint32_t cp_mask = s2_auto_fe_cp_ant_mask(fe, &n_cp_ants, &active_rms);
 
     const volatile uint32_t *ring = (const volatile uint32_t *)(uintptr_t)ring_base;
-    const int32_t mi = fe->dc_i[aw], mq = fe->dc_q[aw];
     int64_t  on_re = 0LL, on_im = 0LL;
     uint64_t on_en = 1ULL;
-    s2_cp_tap_corr(ring, ring_mask, chunk_start_samp, fe->fmt_4x8b, aw, mi, mq, 0, &on_re, &on_im, &on_en);
+    s2_cp_tap_corr(ring, ring_mask, chunk_start_samp, fe, cp_mask, 0, &on_re, &on_im, &on_en);
 
     /* Scale down before squaring so on_re^2 + on_im^2 never overflows uint64_t */
-    int64_t  sr = on_re >> 4, si = on_im >> 4;
+    int64_t  sr = on_re >> 5, si = on_im >> 5;
     uint64_t mag2_on = (uint64_t)(sr * sr + si * si);
     uint32_t mag_on  = s2_isqrt64(mag2_on);
-    uint64_t en_s    = (on_en >> 4);
+    uint64_t en_s    = (on_en >> 5);
     if (en_s == 0ULL) en_s = 1ULL;
     uint32_t coh_q10 = (uint32_t)s2_udiv64((uint64_t)mag_on << 10, en_s);
     if (coh_q10 > 1024u) coh_q10 = 1024u;
@@ -1019,13 +1227,14 @@ static inline void s2_auto_fe_tick(struct s2_auto_fe *fe, uint32_t ring_base, ui
 
     if (fe->slip_cd > 0u) fe->slip_cd = (fe->slip_cd > dt) ? (fe->slip_cd - dt) : 0u;
 
-    uint32_t min_rms = fe->fmt_4x8b ? 5u : 35u;
-    if (coh_q10 >= S2_CP_COH_LOCK_Q10 && coh_q10 <= 1022u && active_rms >= min_rms) {
+    uint32_t min_rms  = fe->fmt_4x8b ? S2_FE_MIN_RMS_8B : S2_FE_MIN_RMS_16B;
+    uint32_t lock_thr = s2_cp_coh_lock_thr(n_cp_ants);
+    if (coh_q10 >= lock_thr && coh_q10 <= 1022u && active_rms >= min_rms) {
         fe->loss_ticks = 0u;
         if (fe->state != 2u) {
             fe->lock_ticks++;
             if (fe->lock_ticks < 2u) {
-                /* Require 2 consecutive ticks >= 380/1024 before entering TRACK (zero false noise lock) */
+                /* Require 2 consecutive ticks >= lock_thr before entering TRACK (zero false noise lock) */
                 fe->cfo_resid_hz = 0;
                 s2_auto_fe_publish_telem(fe, overruns, dsp_us, chunks_sent);
                 return;
@@ -1037,10 +1246,10 @@ static inline void s2_auto_fe_tick(struct s2_auto_fe *fe, uint32_t ring_base, ui
          * 20 ms cooldown) — rejects indoor multipath CP asymmetry -> smooth unidirectional crystal tracking! */
         int64_t  er = 0LL, ei = 0LL, lr = 0LL, li = 0LL;
         uint64_t ee = 1ULL, le = 1ULL;
-        s2_cp_tap_corr(ring, ring_mask, chunk_start_samp, fe->fmt_4x8b, aw, mi, mq, -6, &er, &ei, &ee);
-        s2_cp_tap_corr(ring, ring_mask, chunk_start_samp, fe->fmt_4x8b, aw, mi, mq, +6, &lr, &li, &le);
+        s2_cp_tap_corr(ring, ring_mask, chunk_start_samp, fe, cp_mask, -6, &er, &ei, &ee);
+        s2_cp_tap_corr(ring, ring_mask, chunk_start_samp, fe, cp_mask, +6, &lr, &li, &le);
 
-        er >>= 4; ei >>= 4; lr >>= 4; li >>= 4;
+        er >>= 5; ei >>= 5; lr >>= 5; li >>= 5;
         uint64_t m2_e = (uint64_t)(er * er + ei * ei);
         uint64_t m2_l = (uint64_t)(lr * lr + li * li);
 

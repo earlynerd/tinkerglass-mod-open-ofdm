@@ -725,6 +725,10 @@ static void cp_mrc_poll_ingest(void *ctx)
         s2_cp_mrc_engine_shift_ref(&g_mrc_eng, g_mrc_ctrl.req_shift_samps);
         g_mrc_abort_build = 1u;
     }
+    if (flags & S2_CP_MRC_REQ_FLUSH_RING) {
+        s2_cp_mrc_engine_flush_ring(&g_mrc_eng);
+        g_mrc_abort_build = 1u;
+    }
     if (flags & S2_CP_MRC_REQ_INGEST) {
         uint32_t t0 = cm7_cycles();
         uint32_t b  = g_mrc_ctrl.req_bank;
@@ -735,18 +739,19 @@ static void cp_mrc_poll_ingest(void *ctx)
         uint32_t gpre_bytes = ns * s2_dem_gpre_sym_stride(g_mrc_eng.ants);
         cm7_dcache_invalidate_range(gpre_addr, gpre_bytes);
         uint32_t sym_idx[4];
-        uint8_t  use_full[4], pred_ph[4], ph[4];
+        uint8_t  use_full[4], pred_ph[4], ph[4], good_in[4];
         float    c_in[4], g_in[4];
         for (uint32_t f = 0u; f < ns; f++) {
             sym_idx[f]  = g_mrc_ctrl.req_sym_idx[f];
             use_full[f] = g_mrc_ctrl.req_use_full[f];
             pred_ph[f]  = g_mrc_ctrl.req_pred_ph[f];
             ph[f]       = g_mrc_ctrl.req_ph[f];
+            good_in[f]  = g_mrc_ctrl.req_good[f];
             c_in[f]     = g_mrc_ctrl.req_c[f];
             g_in[f]     = g_mrc_ctrl.req_g[f];
         }
-        s2_cp_mrc_engine_ingest_bank(&g_mrc_eng, (const uint8_t *)(uintptr_t)gpre_addr,
-                                     ns, sym_idx, use_full, pred_ph, ph, c_in, g_in);
+        s2_cp_mrc_engine_ingest_bank_g(&g_mrc_eng, (const uint8_t *)(uintptr_t)gpre_addr,
+                                       ns, sym_idx, use_full, pred_ph, ph, good_in, c_in, g_in);
         g_mrc_ctrl.last_ingest_cyc = cm7_cycles() - t0;
         g_mrc_ctrl.ingest_cnt      = g_mrc_ctrl.ingest_cnt + 1u;
     }

@@ -58,6 +58,7 @@ static inline uint32_t s2_dem_gpre_sym_stride(uint32_t ants)
 #define S2_CP_MRC_REQ_INGEST     (1u << 2) /* read DEM_SRAM_GPRE(req_bank) into sq ring */
 #define S2_CP_MRC_REQ_BUILD      (1u << 3) /* full 4-ant Viterbi + interp + W_BUF[next_slot] */
 #define S2_CP_MRC_REQ_REBAKE     (1u << 4) /* slope-only rebake (reuse g_re/im, a2) */
+#define S2_CP_MRC_REQ_FLUSH_RING (1u << 5) /* invalidate pre-LNA-switch ring slots before ingest */
 
 /*
  * Lock-free uncached AP<->CP control block in CP DTCM (0x20000100 local / 0x70200100 global).
@@ -173,10 +174,12 @@ struct s2_cp_mrc_engine {
     uint32_t slip_mode;
     uint32_t level_mode;
     uint32_t sym_in;
+    uint32_t min_sym;
     uint32_t weights_valid;
     uint32_t cur_slot;
 
     uint8_t  win_ph[S2_DEMOD_AVG];
+    uint8_t  win_good[S2_DEMOD_AVG];
     float    sq_re[S2_CP_MRC_MAX_ANTS][S2_DEMOD_AVG][28];
     float    sq_im[S2_CP_MRC_MAX_ANTS][S2_DEMOD_AVG][28];
     float    pil_re[S2_CP_MRC_MAX_ANTS][S2_DEMOD_AVG][24]; /* time-aligned continual pilots (signs removed) */
@@ -218,6 +221,7 @@ static inline void s2_cp_mrc_engine_reset(struct s2_cp_mrc_engine *e,
     e->slip_mode     = slip_mode;
     e->level_mode    = level_mode;
     e->sym_in        = 0u;
+    e->min_sym       = 0u;
     e->weights_valid = 0u;
     e->last_w_sc     = 0.0f;
     e->w_mean_last   = 0.0f;
@@ -236,7 +240,16 @@ static inline void s2_cp_mrc_engine_reset(struct s2_cp_mrc_engine *e,
         }
     }
     for (int n = 0; n < 112; n++) e->h2_cnt[n] = 0u;
-    for (uint32_t s = 0u; s < S2_DEMOD_AVG; s++) e->win_ph[s] = 0u;
+    for (uint32_t s = 0u; s < S2_DEMOD_AVG; s++) {
+        e->win_ph[s]   = 0u;
+        e->win_good[s] = 0u;
+    }
+}
+
+static inline void s2_cp_mrc_engine_flush_ring(struct s2_cp_mrc_engine *e)
+{
+    e->min_sym = e->sym_in;
+    for (uint32_t s = 0u; s < S2_DEMOD_AVG; s++) e->win_good[s] = 0u;
 }
 
 /* Rotate stored comb-pilot squares by exp(+j * 2*omega*k) on +-2 sample CP-centering slip */
@@ -285,18 +298,19 @@ static S2_DEMOD_NOINLINE void s2_cp_mrc_engine_shift_ref(struct s2_cp_mrc_engine
 
 /*
  * Ingest 1..4 symbols of gathered pre-MRC comb + continual pilot bins from `gpre_base` into CP ring.
- * Uses antenna-outer linear cache-line loops (~22 us/bank on 4-ant, ~11 us on 2-ant at 416 MHz CP)
- * and ingests continual pilots on even symbols (4 exact time-aligned snapshots per 8-sym window!).
+ * Uses antenna-outer linear cache-line loops (~22 us/bank on 4-ant, ~11 us on 2-ant at 416 MHz CP).
+ * Tracks per-slot `win_good[]` so faded/noisy symbols never corrupt the 32-symbol channel average.
  */
-static S2_DEMOD_NOINLINE void s2_cp_mrc_engine_ingest_bank(struct s2_cp_mrc_engine *e,
-                                                           const uint8_t *gpre_base,
-                                                           uint32_t n_syms,
-                                                           const uint32_t sym_idx[4],
-                                                           const uint8_t  use_full[4],
-                                                           const uint8_t  pred_ph[4],
-                                                           const uint8_t  ph[4],
-                                                           const float    c_in[4],
-                                                           const float    g_in[4])
+static S2_DEMOD_NOINLINE void s2_cp_mrc_engine_ingest_bank_g(struct s2_cp_mrc_engine *e,
+                                                             const uint8_t *gpre_base,
+                                                             uint32_t n_syms,
+                                                             const uint32_t sym_idx[4],
+                                                             const uint8_t  use_full[4],
+                                                             const uint8_t  pred_ph[4],
+                                                             const uint8_t  ph[4],
+                                                             const uint8_t  good_in[4],
+                                                             const float    c_in[4],
+                                                             const float    g_in[4])
 {
     static const uint8_t k_pstep[23] = { 3, 2, 4, 1, 2, 0, 6, 1, 1, 2, 2, 7, 4, 6, 1, 6, 1, 4, 0, 1, 5, 2, 2 };
     const float kS  = 1.0f / 32768.0f;
@@ -311,9 +325,17 @@ static S2_DEMOD_NOINLINE void s2_cp_mrc_engine_ingest_bank(struct s2_cp_mrc_engi
         uint32_t slot = si & (S2_DEMOD_AVG - 1u);
         const uint8_t *sym_ptr = gpre_base + f * sym_stride;
         const float dg = wph - g_in[f];
+        const int is_good = (good_in == (const uint8_t *)0 || good_in[f] != 0u) ? 1 : 0;
+
+        if (!is_good && e->weights_valid) {
+            e->win_good[slot] = 0u;
+            e->sym_in = si + 1u;
+            continue;
+        }
 
         if (use_full[f] || ph[f] == pred_ph[f]) {
-            e->win_ph[slot] = ph[f];
+            e->win_ph[slot]   = ph[f];
+            e->win_good[slot] = (uint8_t)is_good;
             int k0 = -444 + (int)ph[f] * 8;
             float sn, cs, dsn, dcs;
             s2_sincosf_fast(wph * (float)(k0 + 1) - c_in[f] - g_in[f] * (float)k0, &sn, &cs);
@@ -397,6 +419,20 @@ static S2_DEMOD_NOINLINE void s2_cp_mrc_engine_ingest_bank(struct s2_cp_mrc_engi
 
         e->sym_in = si + 1u;
     }
+}
+
+static inline void s2_cp_mrc_engine_ingest_bank(struct s2_cp_mrc_engine *e,
+                                                const uint8_t *gpre_base,
+                                                uint32_t n_syms,
+                                                const uint32_t sym_idx[4],
+                                                const uint8_t  use_full[4],
+                                                const uint8_t  pred_ph[4],
+                                                const uint8_t  ph[4],
+                                                const float    c_in[4],
+                                                const float    g_in[4])
+{
+    s2_cp_mrc_engine_ingest_bank_g(e, gpre_base, n_syms, sym_idx, use_full, pred_ph, ph,
+                                   (const uint8_t *)0, c_in, g_in);
 }
 
 /*
@@ -545,11 +581,22 @@ static S2_DEMOD_NOINLINE void s2_cp_mrc_engine_build_weights(struct s2_cp_mrc_en
             }
             e->h2_cnt[n] = 0u;
         }
+        /* Always average full 32-symbol (1.25 ms) sliding window = 8 comb hits/pilot + 16 continual
+         * pilots (+6 dB channel-est & Viterbi anchor SNR vs 8-sym window!), while keeping fast
+         * refresh cadence (every 16 or 32 syms). Exclude faded/bad slots whenever all 4 phases
+         * have at least one good symbol so brief snow bursts never poison the channel estimate. */
         uint32_t n_slots = (e->sym_in < S2_DEMOD_AVG) ? e->sym_in : S2_DEMOD_AVG;
-        if ((e->track & S2_DEMOD_TRACK_REFRESH) && n_slots > S2_DEMOD_FAST_AVG) {
-            n_slots = S2_DEMOD_FAST_AVG;
+        if (e->sym_in > e->min_sym) {
+            uint32_t post_flush = e->sym_in - e->min_sym;
+            if (post_flush >= 4u && post_flush < n_slots) n_slots = post_flush;
         }
         uint32_t s0 = (e->sym_in >= n_slots) ? (e->sym_in - n_slots) : 0u;
+        uint32_t good_ph_mask = 0u;
+        for (uint32_t i = 0u; i < n_slots; i++) {
+            const uint32_t s = (s0 + i) & (S2_DEMOD_AVG - 1u);
+            if (e->win_good[s]) good_ph_mask |= (1u << (e->win_ph[s] & 3u));
+        }
+        const int use_good_only = (good_ph_mask == 0x0fu) ? 1 : 0;
         float pil_r[S2_CP_MRC_MAX_ANTS][24], pil_i[S2_CP_MRC_MAX_ANTS][24];
         for (uint32_t a = 0u; a < ants; a++) {
             for (int i = 0; i < 24; i++) { pil_r[a][i] = 0.0f; pil_i[a][i] = 0.0f; }
@@ -557,6 +604,7 @@ static S2_DEMOD_NOINLINE void s2_cp_mrc_engine_build_weights(struct s2_cp_mrc_en
         uint32_t pil_cnt = 0u;
         for (uint32_t i = 0u; i < n_slots; i++) {
             const uint32_t s = (s0 + i) & (S2_DEMOD_AVG - 1u);
+            if (use_good_only && !e->win_good[s]) continue;
             int ph_s = (int)e->win_ph[s];
             for (int n = ph_s; n < 112; n += 4) {
                 int idx = n >> 2;

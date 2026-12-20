@@ -1779,7 +1779,10 @@ int main(int argc, char **argv) {
     if (argc >= 2 && strcmp(argv[1], "live-eval") == 0) {
         int ev_freq = TG_OPEN_OFDM_DEFAULT_FREQ;
         ofdm_band_t ev_band = OFDM_BAND_WIDE;
-        int ev_two_ant = 1, ev_gain = 12, ev_nco = 1, ev_video0 = 0, ev_l1c_lite = 0;
+        int ev_l1c_lite = (access(l1c_path, R_OK) == 0) ? 1 : 0;
+        int ev_two_ant = ev_l1c_lite ? 4 : 2;
+        int ev_ants_explicit = 0;
+        int ev_gain = 12, ev_nco = 1, ev_video0 = 0;
         double ev_sec = 8.0;
         const char *ev_best = NULL, *ev_worst = NULL, *ev_mid = NULL, *ev_dump = NULL;
         s2_stream_opts_t ev_opts;
@@ -1790,13 +1793,14 @@ int main(int argc, char **argv) {
                 const char *b = argv[++i];
                 ev_band = (strcmp(b, "narrow") == 0) ? OFDM_BAND_NARROW : OFDM_BAND_WIDE;
             }
-            else if (strcmp(argv[i], "--ant1") == 0) ev_two_ant = 0;
-            else if (strcmp(argv[i], "--ant2") == 0) ev_two_ant = 2;
-            else if (strcmp(argv[i], "--ant4") == 0) { ev_two_ant = 4; ev_l1c_lite = 1; }
+            else if (strcmp(argv[i], "--ant1") == 0) { ev_two_ant = 0; ev_ants_explicit = 1; }
+            else if (strcmp(argv[i], "--ant2") == 0) { ev_two_ant = 2; ev_ants_explicit = 1; }
+            else if (strcmp(argv[i], "--ant4") == 0) { ev_two_ant = 4; ev_l1c_lite = 1; ev_ants_explicit = 1; }
             else if (strcmp(argv[i], "--ants") == 0 && i + 1 < argc) {
                 int na = atoi(argv[++i]);
                 ev_two_ant = (na == 4) ? 4 : ((na == 1) ? 0 : 2);
                 if (na == 4) ev_l1c_lite = 1;
+                ev_ants_explicit = 1;
             }
             else if (strcmp(argv[i], "--gain") == 0 && i + 1 < argc) ev_gain = atoi(argv[++i]);
             else if (strcmp(argv[i], "--nco") == 0 && i + 1 < argc) ev_nco = atoi(argv[++i]) ? 1 : 0;
@@ -1820,10 +1824,12 @@ int main(int argc, char **argv) {
             else if (strcmp(argv[i], "--cp") == 0 && i + 1 < argc) cp_path = argv[++i];
             else if (strcmp(argv[i], "--l1c") == 0 && i + 1 < argc) { l1c_path = argv[++i]; ev_l1c_lite = 1; }
             else if (strcmp(argv[i], "--l1c-lite") == 0) ev_l1c_lite = 1;
+            else if (strcmp(argv[i], "--stock-l1c") == 0) { ev_l1c_lite = 0; if (!ev_ants_explicit) ev_two_ant = 2; }
             else if (strcmp(argv[i], "--boot") == 0 && i + 1 < argc) boot_path = argv[++i];
             else if (strcmp(argv[i], "--rpc") == 0 && i + 1 < argc) rpc_path = argv[++i];
             else { fprintf(stderr, "[live-eval] unknown arg: %s\n", argv[i]); return 1; }
         }
+        if (!ev_l1c_lite && ev_two_ant == 4) ev_two_ant = 2;
         s2_radio_set_opts(&ev_opts);
         return run_live_eval_s2(ev_freq, ev_band, ev_two_ant, ev_gain, ev_nco, ev_sec, ev_video0,
                                 ev_best, ev_worst, ev_mid, ev_dump,
@@ -1831,12 +1837,13 @@ int main(int argc, char **argv) {
     }
 
     if (argc >= 2 && strcmp(argv[1], "dsp-test") == 0) {
-        int use_lite = 0;
+        int use_lite = (access(l1c_path, R_OK) == 0) ? 1 : 0;
         for (int i = 2; i < argc; i++) {
             if (strcmp(argv[i], "--ap") == 0 && i + 1 < argc) ap_path = argv[++i];
             else if (strcmp(argv[i], "--cp") == 0 && i + 1 < argc) cp_path = argv[++i];
             else if (strcmp(argv[i], "--l1c") == 0 && i + 1 < argc) { l1c_path = argv[++i]; use_lite = 1; }
             else if (strcmp(argv[i], "--l1c-lite") == 0) use_lite = 1;
+            else if (strcmp(argv[i], "--stock-l1c") == 0) use_lite = 0;
             else if (strcmp(argv[i], "--boot") == 0 && i + 1 < argc) boot_path = argv[++i];
             else if (strcmp(argv[i], "--rpc") == 0 && i + 1 < argc) rpc_path = argv[++i];
         }
@@ -1844,7 +1851,7 @@ int main(int argc, char **argv) {
     }
 
     if (argc >= 2 && strcmp(argv[1], "scan") == 0) {
-        int gain_db = 12, use_lite = 0;
+        int gain_db = 12, use_lite = (access(l1c_path, R_OK) == 0) ? 1 : 0;
         const char *out_path = NULL;
         for (int i = 2; i < argc; i++) {
             if (strcmp(argv[i], "--gain") == 0 && i + 1 < argc) gain_db = atoi(argv[++i]);
@@ -1853,6 +1860,7 @@ int main(int argc, char **argv) {
             else if (strcmp(argv[i], "--cp") == 0 && i + 1 < argc) cp_path = argv[++i];
             else if (strcmp(argv[i], "--l1c") == 0 && i + 1 < argc) { l1c_path = argv[++i]; use_lite = 1; }
             else if (strcmp(argv[i], "--l1c-lite") == 0) use_lite = 1;
+            else if (strcmp(argv[i], "--stock-l1c") == 0) use_lite = 0;
             else if (strcmp(argv[i], "--boot") == 0 && i + 1 < argc) boot_path = argv[++i];
             else if (strcmp(argv[i], "--rpc") == 0 && i + 1 < argc) rpc_path = argv[++i];
         }
@@ -1868,7 +1876,7 @@ int main(int argc, char **argv) {
     int freq_mhz = TG_OPEN_OFDM_DEFAULT_FREQ;
     int gain_db = 12, show_osd = 1, use_nco = 1;
     int band_sel = -1;
-    int use_l1c_lite = 0;
+    int use_l1c_lite = (access(l1c_path, R_OK) == 0) ? 1 : 0;
     const char *replay_path = NULL, *ppm_path = NULL, *best_ppm = NULL, *worst_ppm = NULL;
     int bench_nv12 = 0, do_qa = 0, do_video0 = 0, save_at = 0;
     s2_stream_opts_t s2_opts;
@@ -1898,6 +1906,7 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "--cp") == 0 && i + 1 < argc) cp_path = argv[++i];
         else if (strcmp(argv[i], "--l1c") == 0 && i + 1 < argc) { l1c_path = argv[++i]; use_l1c_lite = 1; }
         else if (strcmp(argv[i], "--l1c-lite") == 0) use_l1c_lite = 1;
+        else if (strcmp(argv[i], "--stock-l1c") == 0) use_l1c_lite = 0;
         else if (strcmp(argv[i], "--boot") == 0 && i + 1 < argc) boot_path = argv[++i];
         else if (strcmp(argv[i], "--rpc") == 0 && i + 1 < argc) rpc_path = argv[++i];
         else if (strcmp(argv[i], "--replay") == 0 && i + 1 < argc) replay_path = argv[++i];

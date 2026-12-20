@@ -438,8 +438,10 @@ int s2_radio_tune(int freq_mhz, int band_narrow, int two_ant, int gain_db, int u
             }
         }
         const uint32_t lo_off_khz = (uint32_t)radio_s2_lo_khz();
+        const uint32_t cfg_a1 = ant_mask | ((lo_off_khz & 0x7fffu) << 16) |
+                                (band_narrow ? S2_AMT_LITE_CFG_NARROW : 0u);
         if (s2_rpc(g_s2.fd, S2_USB_OP_AMT_LITE, S2_AMT_LITE_CONFIGURE,
-                   (uint32_t)freq_mhz * 1000u, ant_mask | (lo_off_khz << 16), (uint32_t)(int32_t)gain_db, &rsp, NULL, 0u) != 0 ||
+                   (uint32_t)freq_mhz * 1000u, cfg_a1, (uint32_t)(int32_t)gain_db, &rsp, NULL, 0u) != 0 ||
             rsp.status != 0u) {
             fprintf(stderr, "s2_radio: AMT Lite CONFIGURE(%d MHz) failed st=0x%08x\n", freq_mhz, rsp.status);
             return -1;
@@ -470,8 +472,8 @@ int s2_radio_tune(int freq_mhz, int band_narrow, int two_ant, int gain_db, int u
                         (drsp.v3 >> 16) & 0xffu, (drsp.v3 >> 24) & 0xffu);
             }
         }
-        fprintf(stderr, "s2_radio: AMT Lite tuned %d MHz (lo=%u kHz, nco_step=0x%08x, 27.0 MS/s, %d-ant mask=0x%x, gain=%d dB, nco=%d)\n",
-                freq_mhz, tuned_lo_khz, tuned_nco_step, n_ants, ant_mask, gain_db, use_nco);
+        fprintf(stderr, "s2_radio: AMT Lite tuned %d MHz (lo=%u kHz, nco_step=0x%08x, %.1f MS/s, %d-ant mask=0x%x, gain=%d dB, nco=%d)\n",
+                freq_mhz, tuned_lo_khz, tuned_nco_step, band_narrow ? 17.0 : 27.0, n_ants, ant_mask, gain_db, use_nco);
         return 0;
     }
 
