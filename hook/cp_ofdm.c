@@ -801,6 +801,14 @@ static void cp_mrc_service(void)
         uint32_t t0        = cm7_cycles();
 
         g_mrc_ctrl.active_build = 1u;
+        {
+            /* Map live NCO offset to carrier index for optional DC-comb notch interpolation */
+            float f_dc = (float)nco_hz * (1024.0f / 27000000.0f);
+            float k_dc = f_dc - 1.0f - (float)g_mrc_eng.sh;
+            while (k_dc >=  512.0f) k_dc -= 1024.0f;
+            while (k_dc <  -512.0f) k_dc += 1024.0f;
+            g_mrc_eng.dc_bin = (nco_hz != 0) ? k_dc : 999.0f;
+        }
         s2_cp_mrc_engine_build_weights(&g_mrc_eng, rebake, avg_g, clip_mask, noise,
                                        pref_re, pref_im,
                                        (int16_t *)(uintptr_t)w_addr,

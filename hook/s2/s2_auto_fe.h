@@ -80,6 +80,7 @@ struct s2_agc_ch {
     uint32_t lna_cd;
     uint32_t settle_hold;
     uint32_t lna_switches;
+    uint32_t panic_streak;
 };
 
 struct s2_auto_fe {
@@ -461,19 +462,35 @@ static inline int s2_agc_ch_tick_dt(struct s2_agc_ch *ch, uint32_t rms, uint32_t
     return s2_agc_ch_apply(ch, s2_agc_step_db(rms, peak));
 }
 
-/* Glitch-filtered AGC tick (S2_DEMOD_AGC_PEAKS): panic needs >= 3 samples & >= 2 ticks post-change */
+/* Impulse-debounced AGC tick (S2_DEMOD_AGC_PEAKS): rejects single-tick interference bursts by
+ * requiring 3 consecutive ticks (15 ms) of soft panic or 2 consecutive ticks (10 ms) of hard clip! */
 static inline int s2_agc_ch_tick_peaks_dt(struct s2_agc_ch *ch, uint32_t rms, uint32_t over, uint32_t dt)
 {
     if (dt == 0u) dt = 1u;
     if (ch->lna_cd > 0u) ch->lna_cd = (ch->lna_cd > dt) ? (ch->lna_cd - dt) : 0u;
+    const uint32_t ov_lo = over & 0xffffu;
+    const uint32_t ov_hi = over >> 16;
+    if (ov_hi >= S2_AGC_PEAK_MIN || ov_lo >= S2_AGC_PEAK_MIN) {
+        if (ch->panic_streak < 16u) ch->panic_streak++;
+    } else {
+        ch->panic_streak = 0u;
+    }
+    uint32_t eff_over = 0u;
+    if (ov_hi >= S2_AGC_PEAK_MIN && ch->panic_streak >= 2u) {
+        eff_over = over;
+    } else if (ov_lo >= S2_AGC_PEAK_MIN && ch->panic_streak >= 3u) {
+        eff_over = ov_lo;
+    }
     if (ch->settle_hold > 0u) {
         ch->settle_hold = (ch->settle_hold > dt) ? (ch->settle_hold - dt) : 0u;
-        if ((over >> 16) < S2_AGC_PEAK_MIN ||
+        if ((eff_over >> 16) < S2_AGC_PEAK_MIN ||
             ch->settle_hold + S2_AGC_PANIC_AFTER > S2_AGC_SETTLE_TICKS) {
             return 0;
         }
     }
-    return s2_agc_ch_apply(ch, s2_agc_step_db_peaks(rms, over));
+    int changed = s2_agc_ch_apply(ch, s2_agc_step_db_peaks(rms, eff_over));
+    if (changed) ch->panic_streak = 0u;
+    return changed;
 }
 
 static inline int s2_agc_ch_tick(struct s2_agc_ch *ch, uint32_t rms, uint32_t peak)
@@ -532,6 +549,15 @@ static inline void s2_auto_apply_gain(uint32_t ant_mask, int32_t gain_db)
     if (S2_REG32(S2_L1C_AMT_SCHED_HOOK) == S2_L1C_AMT_SCHED_BR &&
         S2_REG32(S2_L1C_AMT_TRAMP_CTL) == 0xadu) {
         s2_l1c_tramp_set_ctl(S2_L1C_AMT_CTL_ONESHOT_AC);
+    }
+}
+
+/* Independent per-pair RFIC gain update on standalone L1C (port0=0x03: A0/A1, port1=0x0c: A2/A3). */
+static inline void s2_auto_apply_gain_pair(uint32_t pair_mask, int32_t gain_even_db, int32_t gain_odd_db)
+{
+    if (s2_amt_lite_active()) {
+        (void)s2_amt_lite_rpc_fast(S2_AMT_LITE_SET_GAIN, pair_mask,
+                                   (uint32_t)gain_even_db, (uint32_t)gain_odd_db);
     }
 }
 
@@ -849,16 +875,24 @@ static inline void s2_auto_fe_measure_rms(struct s2_auto_fe *fe, uint32_t ring_b
 }
 
 /*
- * Fast 4-symbol even-strided multi-antenna CP-boundary acquisition (<0.22 ms on CM7 @ 416 MHz).
- * Sums phase-invariant lag-1024 CP products across all active non-clipped antennas (+3..+6 dB SNR!),
- * locks `*rd_samp` to the exact even-aligned OpenOFDM symbol boundary, advances `*rd_samp` by exact
- * multiples of 1056 behind live `wr_samp`, and snaps initial CFO when coherence passes threshold.
+ * Multi-antenna CP-boundary acquisition (up to 16 symbols = +6 dB over 4-sym acquire, <0.7 ms on CM7):
+ * Sums phase-invariant lag-1024 CP products across all active non-clipped antennas, subtracts the
+ * circular mean lag-1024 correlation (cancelling LO leakage / CW tones at ANY NCO offset!), locks
+ * `*rd_samp` to the exact even-aligned OpenOFDM symbol boundary, advances `*rd_samp` behind live
+ * `wr_samp`, and snaps initial CFO when coherence passes threshold.
  */
 static inline int s2_auto_cp_acquire(struct s2_auto_fe *fe, uint32_t ring_base,
                                      uint32_t ring_mask, uint32_t base_samp,
                                      uint32_t *rd_samp, uint32_t wr_samp)
 {
-    s2_auto_fe_measure_rms(fe, ring_base, ring_mask, base_samp, 4u * S2_OFDM_TSYM);
+    uint32_t avail_samps = (wr_samp - base_samp) & ring_mask;
+    uint32_t n_acq_syms  = 4u;
+    if (avail_samps < (ring_mask >> 1)) {
+        if (avail_samps >= 17u * S2_OFDM_TSYM)      n_acq_syms = 16u;
+        else if (avail_samps >= 9u * S2_OFDM_TSYM)  n_acq_syms = 8u;
+    }
+
+    s2_auto_fe_measure_rms(fe, ring_base, ring_mask, base_samp, n_acq_syms * S2_OFDM_TSYM);
 
     uint32_t n_cp_ants = 1u, active_rms = 0u;
     const uint32_t cp_mask = s2_auto_fe_cp_ant_mask(fe, &n_cp_ants, &active_rms);
@@ -875,7 +909,7 @@ static inline int s2_auto_cp_acquire(struct s2_auto_fe *fe, uint32_t ring_base,
         const int32_t mi1 = fe->dc_i[1], mq1 = fe->dc_q[1];
         const int32_t mi2 = fe->dc_i[2], mq2 = fe->dc_q[2];
         const int32_t mi3 = fe->dc_i[3], mq3 = fe->dc_q[3];
-        for (uint32_t sym = 0u; sym < 4u; sym++) {
+        for (uint32_t sym = 0u; sym < n_acq_syms; sym++) {
             uint32_t sbase = base_samp + sym * S2_OFDM_TSYM;
             for (uint32_t j = 0u; j < S2_OFDM_HALF_TSYM; j++) {
                 uint32_t m    = j << 1;
@@ -934,7 +968,7 @@ static inline int s2_auto_cp_acquire(struct s2_auto_fe *fe, uint32_t ring_base,
     } else {
         const int32_t mi0 = fe->dc_i[0], mq0 = fe->dc_q[0];
         const int32_t mi1 = fe->dc_i[1], mq1 = fe->dc_q[1];
-        for (uint32_t sym = 0u; sym < 4u; sym++) {
+        for (uint32_t sym = 0u; sym < n_acq_syms; sym++) {
             uint32_t sbase = base_samp + sym * S2_OFDM_TSYM;
             for (uint32_t j = 0u; j < S2_OFDM_HALF_TSYM; j++) {
                 uint32_t m    = j << 1;
@@ -970,6 +1004,24 @@ static inline int s2_auto_cp_acquire(struct s2_auto_fe *fe, uint32_t ring_base,
         }
     }
 
+    /* Subtract circular mean lag-1024 correlation (cancels NCO-shifted LO leakage / CW tones at ANY freq!) */
+    {
+        int64_t m_re = 0LL, m_im = 0LL;
+        for (uint32_t j = 0u; j < S2_OFDM_HALF_TSYM; j++) {
+            m_re += (int64_t)g_s2_fe_fold_re[j];
+            m_im += (int64_t)g_s2_fe_fold_im[j];
+        }
+        int32_t avg_re  = (int32_t)s2_sdiv64(m_re, (int64_t)S2_OFDM_HALF_TSYM);
+        int32_t avg_im  = (int32_t)s2_sdiv64(m_im, (int64_t)S2_OFDM_HALF_TSYM);
+        int32_t tone_en = (int32_t)s2_isqrt64((uint64_t)((int64_t)avg_re * avg_re + (int64_t)avg_im * avg_im));
+        for (uint32_t j = 0u; j < S2_OFDM_HALF_TSYM; j++) {
+            g_s2_fe_fold_re[j] -= avg_re;
+            g_s2_fe_fold_im[j] -= avg_im;
+            int32_t ej = g_s2_fe_fold_en[j] - tone_en;
+            g_s2_fe_fold_en[j] = (ej > 1) ? ej : 1;
+        }
+    }
+
     /* Running 16-tap circular boxcar over 528 even offsets (= 32-sample CP, 128-bit DDMA aligned) */
     int64_t sr = 0LL, si = 0LL, se = 0LL;
     for (uint32_t k = 0u; k < S2_OFDM_HALF_CP; k++) {
@@ -982,13 +1034,13 @@ static inline int s2_auto_cp_acquire(struct s2_auto_fe *fe, uint32_t ring_base,
     int64_t  best_re  = 0LL, best_im = 0LL, best_en = 1LL;
     uint32_t best_off = 0u;
     for (uint32_t j = 0u; j < S2_OFDM_HALF_TSYM; j++) {
-        int64_t sr_s = sr >> 5, si_s = si >> 5;
+        int64_t sr_s = sr >> 7, si_s = si >> 7;
         uint64_t m2 = (uint64_t)(sr_s * sr_s + si_s * si_s);
         if (m2 > best_m2) {
             best_m2  = m2;
             best_re  = sr;
             best_im  = si;
-            best_en  = (se > 32LL) ? (se >> 5) : 1LL;
+            best_en  = (se > 128LL) ? (se >> 7) : 1LL;
             best_off = j << 1;
         }
         uint32_t add_j = j + S2_OFDM_HALF_CP;
@@ -1191,18 +1243,43 @@ static inline void s2_auto_fe_tick(struct s2_auto_fe *fe, uint32_t ring_base, ui
         }
     }
     if (!fe->gain_hold) {
-        int changed = fe->agc_peaks
-                    ? s2_agc_ch_tick_peaks_dt(&fe->agc_a2, rms_ctl, ov_lo | (ov_hi << 16), dt)
-                    : s2_agc_ch_tick_dt(&fe->agc_a2, rms_ctl, pk_ctl, dt);
-        if (changed) {
-            fe->agc_a0.gain_db  = fe->agc_a2.gain_db;
-            fe->agc_a0.lna_high = fe->agc_a2.lna_high;
-            fe->agc_a1.gain_db  = fe->agc_a2.gain_db;
-            fe->agc_a1.lna_high = fe->agc_a2.lna_high;
-            fe->agc_a3.gain_db  = fe->agc_a2.gain_db;
-            fe->agc_a3.lna_high = fe->agc_a2.lna_high;
-            s2_auto_apply_gain(fe->ant_mask, fe->agc_a2.gain_db);
-            fe->agc_updates++;
+        if (fe->fmt_4x8b && s2_amt_lite_active()) {
+            /* Independent per-antenna RFIC gain control on standalone L1C (4x8-bit):
+             * keeps all 4 chains at optimal ~23 LSB int8 sweet spot even with 12+ dB patch/omni mismatch! */
+            struct s2_agc_ch *chs[4] = { &fe->agc_a0, &fe->agc_a1, &fe->agc_a2, &fe->agc_a3 };
+            const uint32_t rm[4] = { fe->rms_a0, fe->rms_a1, fe->rms_a2, fe->rms_a3 };
+            const uint32_t pk[4] = { fe->peak_a0, fe->peak_a1, fe->peak_a2, fe->peak_a3 };
+            const uint32_t ov[4] = { fe->over_a0, fe->over_a1, fe->over_a2, fe->over_a3 };
+            int chg[4] = { 0, 0, 0, 0 };
+            for (uint32_t a = 0u; a < 4u; a++) {
+                uint32_t ra = rm[a] * S2_AGC_8B_RMS_MUL;
+                uint32_t pa = pk[a] * S2_AGC_8B_PK_MUL;
+                chg[a] = fe->agc_peaks
+                       ? s2_agc_ch_tick_peaks_dt(chs[a], ra, ov[a], dt)
+                       : s2_agc_ch_tick_dt(chs[a], ra, pa, dt);
+            }
+            if (chg[0] || chg[1]) {
+                s2_auto_apply_gain_pair(0x03u, fe->agc_a0.gain_db, fe->agc_a1.gain_db);
+                fe->agc_updates++;
+            }
+            if (chg[2] || chg[3]) {
+                s2_auto_apply_gain_pair(0x0cu, fe->agc_a2.gain_db, fe->agc_a3.gain_db);
+                fe->agc_updates++;
+            }
+        } else {
+            int changed = fe->agc_peaks
+                        ? s2_agc_ch_tick_peaks_dt(&fe->agc_a2, rms_ctl, ov_lo | (ov_hi << 16), dt)
+                        : s2_agc_ch_tick_dt(&fe->agc_a2, rms_ctl, pk_ctl, dt);
+            if (changed) {
+                fe->agc_a0.gain_db  = fe->agc_a2.gain_db;
+                fe->agc_a0.lna_high = fe->agc_a2.lna_high;
+                fe->agc_a1.gain_db  = fe->agc_a2.gain_db;
+                fe->agc_a1.lna_high = fe->agc_a2.lna_high;
+                fe->agc_a3.gain_db  = fe->agc_a2.gain_db;
+                fe->agc_a3.lna_high = fe->agc_a2.lna_high;
+                s2_auto_apply_gain(fe->ant_mask, fe->agc_a2.gain_db);
+                fe->agc_updates++;
+            }
         }
     }
 

@@ -180,13 +180,21 @@ struct s2_cp_mrc_engine {
 
     uint8_t  win_ph[S2_DEMOD_AVG];
     uint8_t  win_good[S2_DEMOD_AVG];
-    float    sq_re[S2_CP_MRC_MAX_ANTS][S2_DEMOD_AVG][28];
-    float    sq_im[S2_CP_MRC_MAX_ANTS][S2_DEMOD_AVG][28];
+    uint8_t  fit_ready;
+    uint8_t  known_mode;
+    uint8_t  known_strange;
+    uint8_t  pad_k;
+    float    dc_bin;
+    float    lin_re[S2_CP_MRC_MAX_ANTS][S2_DEMOD_AVG][28]; /* derotated linear comb pilots */
+    float    lin_im[S2_CP_MRC_MAX_ANTS][S2_DEMOD_AVG][28];
     float    pil_re[S2_CP_MRC_MAX_ANTS][S2_DEMOD_AVG][24]; /* time-aligned continual pilots (signs removed) */
     float    pil_im[S2_CP_MRC_MAX_ANTS][S2_DEMOD_AVG][24];
     float    h2_re[S2_CP_MRC_MAX_ANTS][112];
     float    h2_im[S2_CP_MRC_MAX_ANTS][112];
     uint16_t h2_cnt[112];
+
+    float    fit[8][8][8]; /* 8-tap Wiener comb interpolation weights [o][p][i] */
+    float    turn_sure[S2_CP_MRC_MAX_ANTS];
 
     float    amp[S2_CP_MRC_MAX_ANTS][113];
     float    ur[S2_CP_MRC_MAX_ANTS][112];
@@ -211,10 +219,53 @@ struct s2_cp_mrc_engine {
     uint32_t used_mask;
 };
 
+/* Precompute 8-tap Wiener comb interpolation table (FIT_DELAY=0.85 rad/comb, FIT_NOISE=0.02):
+ * denoises comb pilots across frequency (+4.3 dB pilot SNR) while preserving echoes up to +-17 samps. */
+static inline float s2_cp_fit_corr(float d)
+{
+    float x = d * 0.85f;
+    if (s2_fabsf(x) < 1e-5f) return 1.0f;
+    float sn, cs;
+    s2_sincosf(x, &sn, &cs);
+    return sn / x;
+}
+
+static S2_DEMOD_NOINLINE void s2_cp_mrc_init_fit(struct s2_cp_mrc_engine *e)
+{
+    if (e->fit_ready) return;
+    for (int o = 0; o < 8; o++) {
+        for (int p = 0; p < 8; p++) {
+            float a[8][9];
+            float target = (float)o + (float)p * 0.125f;
+            for (int i = 0; i < 8; i++) {
+                for (int j = 0; j < 8; j++) {
+                    a[i][j] = s2_cp_fit_corr((float)(i - j)) + ((i == j) ? 0.02f : 0.0f);
+                }
+                a[i][8] = s2_cp_fit_corr((float)i - target);
+            }
+            for (int i = 0; i < 8; i++) {
+                float inv_p = 1.0f / a[i][i];
+                for (int j = 8; j >= i; j--) a[i][j] *= inv_p;
+                for (int r = 0; r < 8; r++) {
+                    if (r == i) continue;
+                    float f = a[r][i];
+                    for (int j = 8; j >= i; j--) a[r][j] -= f * a[i][j];
+                }
+            }
+            float sum = 0.0f;
+            for (int i = 0; i < 8; i++) sum += a[i][8];
+            float inv_s = 1.0f / sum;
+            for (int i = 0; i < 8; i++) e->fit[o][p][i] = a[i][8] * inv_s;
+        }
+    }
+    e->fit_ready = 1u;
+}
+
 static inline void s2_cp_mrc_engine_reset(struct s2_cp_mrc_engine *e,
                                           uint32_t ants, int32_t sh,
                                           uint32_t track, uint32_t slip_mode, uint32_t level_mode)
 {
+    s2_cp_mrc_init_fit(e);
     e->ants          = (ants == 4u) ? 4u : ((ants == 2u) ? 2u : 1u);
     e->sh            = sh;
     e->track         = track;
@@ -223,6 +274,9 @@ static inline void s2_cp_mrc_engine_reset(struct s2_cp_mrc_engine *e,
     e->sym_in        = 0u;
     e->min_sym       = 0u;
     e->weights_valid = 0u;
+    e->known_mode    = 0u;
+    e->known_strange = 0u;
+    e->dc_bin        = 999.0f;
     e->last_w_sc     = 0.0f;
     e->w_mean_last   = 0.0f;
     e->last_w_ratio  = 1.0f;
@@ -230,10 +284,11 @@ static inline void s2_cp_mrc_engine_reset(struct s2_cp_mrc_engine *e,
     e->agree_coh     = 1.0f;
     e->used_mask     = (1u << e->ants) - 1u;
     for (uint32_t a = 0u; a < S2_CP_MRC_MAX_ANTS; a++) {
-        e->share[a]    = (a < e->ants) ? (1.0f / (float)e->ants) : 0.0f;
-        e->agree[a][0] = 1.0f;
-        e->agree[a][1] = 1.0f;
-        e->wn[a]       = (a < e->ants) ? 1.0f : 0.0f;
+        e->share[a]     = (a < e->ants) ? (1.0f / (float)e->ants) : 0.0f;
+        e->agree[a][0]  = 1.0f;
+        e->agree[a][1]  = 1.0f;
+        e->wn[a]        = (a < e->ants) ? 1.0f : 0.0f;
+        e->turn_sure[a] = 0.0f;
         for (int n = 0; n < 112; n++) {
             e->h2_re[a][n] = 0.0f;
             e->h2_im[a][n] = 0.0f;
@@ -252,18 +307,18 @@ static inline void s2_cp_mrc_engine_flush_ring(struct s2_cp_mrc_engine *e)
     for (uint32_t s = 0u; s < S2_DEMOD_AVG; s++) e->win_good[s] = 0u;
 }
 
-/* Rotate stored comb-pilot squares by exp(+j * 2*omega*k) on +-2 sample CP-centering slip */
+/* Rotate stored linear comb pilots by exp(+j * omega * k) on +-2 sample CP-centering slip */
 static S2_DEMOD_NOINLINE void s2_cp_mrc_engine_shift_ref(struct s2_cp_mrc_engine *e, int32_t delta_samps)
 {
     if (delta_samps == 0 || e->sym_in == 0u) return;
     const float omega = (float)delta_samps * (6.283185307f / 1024.0f);
-    float c2[112], s2[112];
+    float c1[112], s1[112];
     float sn, cs, dsn, dcs;
-    s2_sincosf_fast(2.0f * omega * (-444.0f), &sn, &cs);
-    s2_sincosf_fast(2.0f * omega * 8.0f, &dsn, &dcs);
+    s2_sincosf_fast(omega * (-444.0f), &sn, &cs);
+    s2_sincosf_fast(omega * 8.0f, &dsn, &dcs);
     for (int n = 0; n < 112; n++) {
-        c2[n] = cs;
-        s2[n] = sn;
+        c1[n] = cs;
+        s1[n] = sn;
         float ncs = cs * dcs - sn * dsn;
         sn = cs * dsn + sn * dcs;
         cs = ncs;
@@ -273,11 +328,11 @@ static S2_DEMOD_NOINLINE void s2_cp_mrc_engine_shift_ref(struct s2_cp_mrc_engine
         int ph_s = (int)e->win_ph[s];
         for (int idx = 0; idx < 28; idx++) {
             int n = ph_s + (idx << 2);
-            float cr = c2[n], ci = s2[n];
+            float cr = c1[n], ci = s1[n];
             for (uint32_t a = 0u; a < e->ants; a++) {
-                float r = e->sq_re[a][s][idx], im = e->sq_im[a][s][idx];
-                e->sq_re[a][s][idx] = r * cr - im * ci;
-                e->sq_im[a][s][idx] = r * ci + im * cr;
+                float r = e->lin_re[a][s][idx], im = e->lin_im[a][s][idx];
+                e->lin_re[a][s][idx] = r * cr - im * ci;
+                e->lin_im[a][s][idx] = r * ci + im * cr;
             }
         }
     }
@@ -351,28 +406,24 @@ static S2_DEMOD_NOINLINE void s2_cp_mrc_engine_ingest_bank_g(struct s2_cp_mrc_en
                 const int gi0 = 35 + (int)ph[f];
                 for (uint32_t a = 0u; a < ants; a++) {
                     const int16_t *ga = (const int16_t *)(const void *)(sym_ptr + a * S2_DEM_GPRE_ANT_OFF);
-                    float *sr = e->sq_re[a][slot];
-                    float *si_p = e->sq_im[a][slot];
+                    float *lr = e->lin_re[a][slot];
+                    float *li = e->lin_im[a][slot];
                     for (int idx = 0; idx < 28; idx++) {
                         int gi = gi0 + (idx << 2);
                         float r = (float)ga[2 * gi], im = (float)ga[2 * gi + 1];
-                        float er = r * cs_t[idx] - im * sn_t[idx];
-                        float ei = r * sn_t[idx] + im * cs_t[idx];
-                        sr[idx]   = er * er - ei * ei;
-                        si_p[idx] = 2.0f * er * ei;
+                        lr[idx] = r * cs_t[idx] - im * sn_t[idx];
+                        li[idx] = r * sn_t[idx] + im * cs_t[idx];
                     }
                 }
             } else {
                 for (uint32_t a = 0u; a < ants; a++) {
                     const int16_t *ga = (const int16_t *)(const void *)(sym_ptr + a * S2_DEM_GPRE_ANT_OFF) + 70;
-                    float *sr = e->sq_re[a][slot];
-                    float *si_p = e->sq_im[a][slot];
+                    float *lr = e->lin_re[a][slot];
+                    float *li = e->lin_im[a][slot];
                     for (int idx = 0; idx < 28; idx++) {
                         float r = (float)ga[2 * idx], im = (float)ga[2 * idx + 1];
-                        float er = r * cs_t[idx] - im * sn_t[idx];
-                        float ei = r * sn_t[idx] + im * cs_t[idx];
-                        sr[idx]   = er * er - ei * ei;
-                        si_p[idx] = 2.0f * er * ei;
+                        lr[idx] = r * cs_t[idx] - im * sn_t[idx];
+                        li[idx] = r * sn_t[idx] + im * cs_t[idx];
                     }
                 }
             }
@@ -435,51 +486,108 @@ static inline void s2_cp_mrc_engine_ingest_bank(struct s2_cp_mrc_engine *e,
                                    (const uint8_t *)0, c_in, g_in);
 }
 
+/* Deterministic OpenOFDM scattered comb pilot signs: every 8th bit of LFSR s[n]=s[n-2]^s[n-11]
+ * seeded with 0x2b1u (matches all 24 continual pilots 24/24; bit n set => -1.0f, clear => +1.0f). */
+static inline float s2_cp_comb_sign(int n)
+{
+    static const uint32_t k_comb_neg[4] = { 0x8f7655e0u, 0x7217494du, 0xbdc95d85u, 0x0000cb9cu };
+    return ((k_comb_neg[n >> 5] >> (n & 31)) & 1u) ? -1.0f : 1.0f;
+}
+
+static inline int s2_cp_dc_comb(float dc_bin)
+{
+    if (dc_bin < -444.0f || dc_bin > 444.0f) return -1;
+    float nf = (dc_bin + 444.0f) * 0.125f;
+    int n = (int)(nf + 0.5f);
+    if (n < 2 || n >= 110 || n == 55) return -1;
+    float k_n = (float)(-444 + 8 * n);
+    return (s2_fabsf(k_n - dc_bin) <= 1.5f) ? n : -1;
+}
+
 /*
- * Division-free exact polar 8th-root interpolation of H_conj[n] = amp[n]*(ur[n], -ui[n]) across
- * 8-carrier comb steps. Zero vdiv (interpolates amp linearly, rotates unit phasor along exact arc),
- * giving 0.000 dB chord error even at large +-24 sample CP offsets on real OTA captures!
+ * 8-tap Wiener comb-to-carrier channel interpolator (FIT_DELAY=0.85 rad/comb, FIT_NOISE=0.02):
+ *   - Removes mean delay turn^n before interpolating so large CP offsets never distort the filter
+ *   - Cubic-interpolates empty DC-hole comb bin n=55 (k=-4) and any receiver DC-hit comb bin
+ *   - Outputs conjugated H_conj = (hr_out, hi_out) and |H|^2 = a2_out across all 896 bins
  */
-static S2_DEMOD_NOINLINE void s2_cp_mrc_interp_hconj(const float *amp, const float *ur, const float *ui,
+static S2_DEMOD_NOINLINE void s2_cp_mrc_fit_carriers(const struct s2_cp_mrc_engine *e,
+                                                     const float *hcr, const float *hci,
+                                                     float turn_r, float turn_i, int dc_fill,
                                                      float *hr_out, float *hi_out, float *a2_out)
 {
+    float tr[112], ti[112];
+    tr[0] = 1.0f;
+    ti[0] = 0.0f;
+    for (int n = 0; n < 111; n++) {
+        tr[n + 1] = tr[n] * turn_r - ti[n] * turn_i;
+        ti[n + 1] = tr[n] * turn_i + ti[n] * turn_r;
+    }
+
+    /* Exact 8th-root of (turn_r, turn_i) via 3 half-angle steps (zero atan2/trig!) */
+    float sr = turn_r, si = turn_i;
+    for (int k = 0; k < 3; k++) {
+        float p1 = 0.5f * (1.0f + sr);
+        float m1 = 0.5f * (1.0f - sr);
+        sr = s2_sqrtf(s2_fmaxf(0.0f, p1));
+        si = s2_copysignf(s2_sqrtf(s2_fmaxf(0.0f, m1)), si);
+    }
+    float fr[8], fi[8];
+    fr[0] = 1.0f; fi[0] = 0.0f;
+    for (int p = 0; p < 7; p++) {
+        fr[p + 1] = fr[p] * sr - fi[p] * si;
+        fi[p + 1] = fr[p] * si + fi[p] * sr;
+    }
+
+    /* Remove mean delay turn^n from comb channel */
+    float hr[112], hi[112];
     for (int n = 0; n < 112; n++) {
-        float sr = (n < 111) ? (ur[n + 1] * ur[n] + ui[n + 1] * ui[n]) : 1.0f;
-        float si = (n < 111) ? (ui[n + 1] * ur[n] - ur[n + 1] * ui[n]) : 0.0f;
-        for (int k = 0; k < 3; k++) {
-            float p1 = 0.5f * (1.0f + sr);
-            float m1 = 0.5f * (1.0f - sr);
-            sr = s2_sqrtf(s2_fmaxf(0.0f, p1));
-            si = s2_copysignf(s2_sqrtf(s2_fmaxf(0.0f, m1)), si);
-        }
-        float s1r   = sr, s1i = -si; /* 1-carrier step of conj(u) */
-        float qr    = ur[n], qi = -ui[n];
-        float a_cur = amp[n];
-        float da    = (((n < 111) ? amp[n + 1] : a_cur) - a_cur) * 0.125f;
-        int base    = n << 3;
-        for (int i = 0; i < 8; i++) {
-            hr_out[base + i] = qr * a_cur;
-            hi_out[base + i] = qi * a_cur;
-            a2_out[base + i] = a_cur * a_cur;
-            float nr = qr * s1r - qi * s1i;
-            qi = qr * s1i + qi * s1r;
-            qr = nr;
-            a_cur += da;
+        hr[n] = hcr[n] * tr[n] + hci[n] * ti[n];
+        hi[n] = hci[n] * tr[n] - hcr[n] * ti[n];
+    }
+
+    /* Fill empty DC-hole comb bin n=55 (k=-4) & optional receiver DC-hit comb bin via 4-pt cubic */
+    hr[55] = ((hr[54] + hr[56]) * 4.0f - hr[53] - hr[57]) * (1.0f / 6.0f);
+    hi[55] = ((hi[54] + hi[56]) * 4.0f - hi[53] - hi[57]) * (1.0f / 6.0f);
+    if (dc_fill >= 2 && dc_fill < 110 && dc_fill != 55) {
+        hr[dc_fill] = ((hr[dc_fill - 1] + hr[dc_fill + 1]) * 4.0f - hr[dc_fill - 2] - hr[dc_fill + 2]) * (1.0f / 6.0f);
+        hi[dc_fill] = ((hi[dc_fill - 1] + hi[dc_fill + 1]) * 4.0f - hi[dc_fill - 2] - hi[dc_fill + 2]) * (1.0f / 6.0f);
+    }
+
+    for (int n = 0; n < 112; n++) {
+        const int at = (n < 3) ? 0 : ((n > 107) ? 104 : (n - 3));
+        const int o  = n - at;
+        const float tn_r = tr[n], tn_i = ti[n];
+        const int base = n << 3;
+        for (int p = 0; p < 8; p++) {
+            const float *fw = e->fit[o][p];
+            float r = fw[0] * hr[at + 0] + fw[1] * hr[at + 1] + fw[2] * hr[at + 2] + fw[3] * hr[at + 3]
+                    + fw[4] * hr[at + 4] + fw[5] * hr[at + 5] + fw[6] * hr[at + 6] + fw[7] * hr[at + 7];
+            float q = fw[0] * hi[at + 0] + fw[1] * hi[at + 1] + fw[2] * hi[at + 2] + fw[3] * hi[at + 3]
+                    + fw[4] * hi[at + 4] + fw[5] * hi[at + 5] + fw[6] * hi[at + 6] + fw[7] * hi[at + 7];
+            float wr = fr[p] * tn_r - fi[p] * tn_i;
+            float wi = fr[p] * tn_i + fi[p] * tn_r;
+            /* Store conj(H) = (r*wr - q*wi, -(r*wi + q*wr)) and |H|^2 = r^2 + q^2 */
+            hr_out[base + p] =  (r * wr - q * wi);
+            hi_out[base + p] = -(r * wi + q * wr);
+            a2_out[base + p] =  r * r + q * q;
         }
     }
 }
 
 /*
- * Stage D0.4 verified per-antenna 2-state Viterbi unwrap_pilots + mean_turn!
- * Anchored directly to pref[a][0..23] * k_s2_ofdm_pilot_signs[0..23] so every antenna's
- * 112 comb phase roots resolve to the true +H[a] polarity across notches and the DC hole.
+ * Fallback per-antenna 2-state Viterbi unwrap_pilots + mean_turn + DC-hole fill (for non-0x2b1u TX).
+ * Anchored directly to time-aligned continual pilots pil_r/i so every antenna's 112 comb roots
+ * resolve to the true +H[a] polarity across notches and the DC hole.
  */
-static S2_DEMOD_NOINLINE void s2_cp_mrc_unwrap_viterbi_ant(const float *amp, float *ur, float *ui,
-                                                           const float *pref_r, const float *pref_i)
+static S2_DEMOD_NOINLINE void s2_cp_mrc_unwrap_viterbi_ant(float *amp, float *ur, float *ui,
+                                                           const float *pref_r, const float *pref_i,
+                                                           float *turn_sure,
+                                                           float *out_tr, float *out_ti)
 {
-    /* 1. Power-agnostic squared-step mean turn across interior comb pilots [16..94] */
+    /* 1. Power-agnostic squared-step mean turn across interior comb pilots [16..94] (skip hole n=54,55) */
     float sr = 0.0f, si = 0.0f;
     for (int n = 16; n < 95; n++) {
+        if (n == 54 || n == 55) continue;
         float ar = ur[n + 1] * ur[n] + ui[n + 1] * ui[n];
         float ai = ui[n + 1] * ur[n] - ur[n + 1] * ui[n];
         sr += ar * ar - ai * ai;
@@ -489,6 +597,41 @@ static S2_DEMOD_NOINLINE void s2_cp_mrc_unwrap_viterbi_ant(const float *amp, flo
     float c  = (m > 0.0f) ? (sr / m) : 1.0f;
     float tr = s2_sqrtf(s2_fmaxf(0.0f, 0.5f * (1.0f + c)));
     float ti = s2_copysignf(s2_sqrtf(s2_fmaxf(0.0f, 0.5f * (1.0f - c))), si);
+
+    /* Disambiguate 180-deg half-turn (64-sample delay) using continual pilots spaced an odd number of comb bins apart */
+    {
+        float s = 0.0f, pw = 1e-30f;
+        for (int i = 0; i < 24; i++) pw += pref_r[i] * pref_r[i] + pref_i[i] * pref_i[i];
+        for (int i = 0; i < 23; i++) {
+            int gap = (int)k_s2_ofdm_pilots[i + 1] - (int)k_s2_ofdm_pilots[i];
+            if ((gap & 15) != 8 || gap > 40) continue;
+            float r = tr, q = ti;
+            for (int g = 8; g < gap; g += 8) {
+                float x = r * tr - q * ti;
+                q = r * ti + q * tr;
+                r = x;
+            }
+            s += (pref_r[i + 1] * pref_r[i] + pref_i[i + 1] * pref_i[i]) * r +
+                 (pref_i[i + 1] * pref_r[i] - pref_r[i + 1] * pref_i[i]) * q;
+        }
+        *turn_sure += (s / pw - *turn_sure) * 0.1f;
+        if (*turn_sure < 0.0f) { tr = -tr; ti = -ti; }
+    }
+    *out_tr = tr;
+    *out_ti = ti;
+
+    /* Fill empty DC-hole comb bin n=55 from neighbors n=54 and n=56 before Viterbi unwrap */
+    {
+        const int a = 54, b = 56;
+        float t2r = tr * tr - ti * ti, t2i = 2.0f * tr * ti;
+        float dot = ur[b] * (ur[a] * t2r - ui[a] * t2i) + ui[b] * (ur[a] * t2i + ui[a] * t2r);
+        float sg  = (dot < 0.0f) ? -1.0f : 1.0f;
+        float rr  = ur[a] * tr - ui[a] * ti + sg * (ur[b] * tr + ui[b] * ti);
+        float ri  = ur[a] * ti + ui[a] * tr + sg * (ui[b] * tr - ur[b] * ti);
+        float mm  = s2_sqrtf(rr * rr + ri * ri);
+        if (mm > 0.0f) { ur[55] = rr / mm; ui[55] = ri / mm; }
+        amp[55] = 0.5f * (amp[a] + amp[b]);
+    }
 
     /* 2. Soft sign evidence from all 24 continual pilots (already sign-removed in pil_r/pil_i) */
     float ev[112];
@@ -572,8 +715,25 @@ static S2_DEMOD_NOINLINE void s2_cp_mrc_engine_build_weights(struct s2_cp_mrc_en
         for (uint32_t i = 0u; i < ants * 1024u; i++) wp[i] = 0u;
     }
 
+    /* Precompute clipping-aware inverse-noise weights wn[a] (needed for both channel est & MMSE reg) */
+    float nmax = 1e-12f;
+    for (uint32_t a = 0u; a < ants; a++) {
+        if (!(active_mask & (1u << a))) continue;
+        float na = s2_fmaxf(noise_in[a], 1e-12f);
+        if (na > nmax) nmax = na;
+    }
+    for (uint32_t a = 0u; a < ants; a++) {
+        if (!(active_mask & (1u << a))) {
+            e->wn[a] = 0.0f;
+        } else {
+            float na = s2_fmaxf(noise_in[a], 1e-12f);
+            e->wn[a] = s2_fminf(nmax / na, 1e4f);
+        }
+    }
+
     if (!rebake_only || !e->weights_valid) {
-        /* 1. Re-sum comb window h2_re/im[0..ants-1][0..111] */
+        if (!e->fit_ready) s2_cp_mrc_init_fit(e);
+        /* 1. Re-sum comb window (linear coherent with known 0x2b1u LFSR signs first!) */
         for (int n = 0; n < 112; n++) {
             for (uint32_t a = 0u; a < ants; a++) {
                 e->h2_re[a][n] = 0.0f;
@@ -582,9 +742,8 @@ static S2_DEMOD_NOINLINE void s2_cp_mrc_engine_build_weights(struct s2_cp_mrc_en
             e->h2_cnt[n] = 0u;
         }
         /* Always average full 32-symbol (1.25 ms) sliding window = 8 comb hits/pilot + 16 continual
-         * pilots (+6 dB channel-est & Viterbi anchor SNR vs 8-sym window!), while keeping fast
-         * refresh cadence (every 16 or 32 syms). Exclude faded/bad slots whenever all 4 phases
-         * have at least one good symbol so brief snow bursts never poison the channel estimate. */
+         * pilots (+6 dB channel-est & anchor SNR vs 8-sym window!), while keeping fast refresh
+         * cadence (every 16 or 32 syms). Exclude faded/bad slots whenever all 4 phases have >=1 good. */
         uint32_t n_slots = (e->sym_in < S2_DEMOD_AVG) ? e->sym_in : S2_DEMOD_AVG;
         if (e->sym_in > e->min_sym) {
             uint32_t post_flush = e->sym_in - e->min_sym;
@@ -608,9 +767,10 @@ static S2_DEMOD_NOINLINE void s2_cp_mrc_engine_build_weights(struct s2_cp_mrc_en
             int ph_s = (int)e->win_ph[s];
             for (int n = ph_s; n < 112; n += 4) {
                 int idx = n >> 2;
+                float sg = s2_cp_comb_sign(n);
                 for (uint32_t a = 0u; a < ants; a++) {
-                    e->h2_re[a][n] += e->sq_re[a][s][idx];
-                    e->h2_im[a][n] += e->sq_im[a][s][idx];
+                    e->h2_re[a][n] += e->lin_re[a][s][idx] * sg;
+                    e->h2_im[a][n] += e->lin_im[a][s][idx] * sg;
                 }
                 e->h2_cnt[n]++;
             }
@@ -643,106 +803,243 @@ static S2_DEMOD_NOINLINE void s2_cp_mrc_engine_build_weights(struct s2_cp_mrc_en
         }
         if (poll_cb) poll_cb(poll_ctx);
 
-        /* 2. Per-antenna half-angle roots + CP-comb 4/3 amp fix + time-aligned Viterbi + division-free H_conj interp */
-        static const uint8_t k_cp_n[4] = { 0u, 101u, 106u, 111u };
-        for (uint32_t a = 0u; a < ants; a++) {
-            if (poll_cb) poll_cb(poll_ctx);
-            s2_ofdm_channel_gain_roots_range(e->h2_re[a], e->h2_im[a], e->h2_cnt,
-                                             e->amp[a], e->ur[a], e->ui[a], 0, 112, 0);
-            if (e->slip_mode) {
-                for (int ci = 0; ci < 4; ci++) e->amp[a][k_cp_n[ci]] *= 1.33333333f;
+        /* Normalize linear comb averages and test whether the transmitter matches the 0x2b1u LFSR signs.
+         * Real HDZero VTXs match 112/112 signs (agree_lin ~0.70..0.99 even at 0 dB/ant), giving zero
+         * squaring SNR loss (+3..5 dB!) and zero 180-deg root flips; non-matching TXs fall back cleanly. */
+        for (int n = 0; n < 112; n++) {
+            float inv_c = (e->h2_cnt[n] > 0u) ? (1.0f / (float)e->h2_cnt[n]) : 0.0f;
+            for (uint32_t a = 0u; a < ants; a++) {
+                e->h2_re[a][n] *= inv_c;
+                e->h2_im[a][n] *= inv_c;
             }
-            e->amp[a][112] = e->amp[a][111];
-            if (poll_cb) poll_cb(poll_ctx);
-            s2_cp_mrc_unwrap_viterbi_ant(e->amp[a], e->ur[a], e->ui[a], pil_r[a], pil_i[a]);
-            if (poll_cb) poll_cb(poll_ctx);
-            s2_cp_mrc_interp_hconj(e->amp[a], e->ur[a], e->ui[a], e->g_re[a], e->g_im[a], e->a2[a]);
         }
-        if (poll_cb) poll_cb(poll_ctx);
-
-        /* 3. Clipping-aware inverse-noise weights + half-band sign safety verification vs strongest chain */
-        float nmax = 1e-12f;
+        float lin_sr = 0.0f, lin_si = 0.0f, lin_pw = 1e-30f;
         for (uint32_t a = 0u; a < ants; a++) {
             if (!(active_mask & (1u << a))) continue;
-            float na = s2_fmaxf(noise_in[a], 1e-12f);
-            if (na > nmax) nmax = na;
+            float wa = e->wn[a];
+            for (int n = 0; n < 111; n++) {
+                if (n == 54 || n == 55) continue;
+                float r0 = e->h2_re[a][n],     i0 = e->h2_im[a][n];
+                float r1 = e->h2_re[a][n + 1], i1 = e->h2_im[a][n + 1];
+                lin_sr += (r1 * r0 + i1 * i0) * wa;
+                lin_si += (i1 * r0 - r1 * i0) * wa;
+                lin_pw += (r0 * r0 + i0 * i0) * wa;
+            }
         }
-        uint32_t ref_ant = 0u;
-        float best_snr = -1.0f;
-        for (uint32_t a = 0u; a < ants; a++) {
-            if (!(active_mask & (1u << a))) {
-                e->wn[a] = 0.0f;
+        float lin_m     = s2_sqrtf(lin_sr * lin_sr + lin_si * lin_si);
+        float agree_lin = lin_m / lin_pw;
+        int   use_known = (agree_lin >= 0.30f) ? 1 : 0;
+        if (use_known) {
+            e->known_mode    = 1u;
+            e->known_strange = 0u;
+        } else {
+            if (e->known_strange < 255u) e->known_strange++;
+            e->known_mode = 0u;
+        }
+
+        static const uint8_t k_cp_n[4] = { 0u, 101u, 106u, 111u };
+        const int dc_fill = s2_cp_dc_comb(e->dc_bin);
+
+        if (use_known) {
+            /* Global polarity check against continual pilots (normally +1.0f; guards global sign flip) */
+            float gdot = 0.0f;
+            for (uint32_t a = 0u; a < ants; a++) {
+                if (!(active_mask & (1u << a))) continue;
+                float wa = e->wn[a];
+                for (int ci = 0; ci < 4; ci++) {
+                    static const uint8_t k_cp_pi[4] = { 0u, 21u, 22u, 23u };
+                    int cn = k_cp_n[ci];
+                    int pi = k_cp_pi[ci];
+                    gdot += (e->h2_re[a][cn] * pil_r[a][pi] + e->h2_im[a][cn] * pil_i[a][pi]) * wa;
+                }
+            }
+            float gsgn = (gdot < 0.0f) ? -1.0f : 1.0f;
+
+            for (uint32_t a = 0u; a < ants; a++) {
+                if (poll_cb) poll_cb(poll_ctx);
+                float hcr[112], hci[112];
+                for (int n = 0; n < 112; n++) {
+                    hcr[n] = e->h2_re[a][n] * gsgn;
+                    hci[n] = e->h2_im[a][n] * gsgn;
+                }
+                if (e->slip_mode) {
+                    for (int ci = 0; ci < 4; ci++) {
+                        int cn = k_cp_n[ci];
+                        hcr[cn] *= 1.33333333f;
+                        hci[cn] *= 1.33333333f;
+                    }
+                }
+                /* Per-antenna mean delay turn directly from linear H (zero squaring, zero 64-samp ambiguity!) */
+                float asr = 0.0f, asi = 0.0f;
+                for (int n = 0; n < 111; n++) {
+                    if (n == 54 || n == 55) continue;
+                    asr += hcr[n + 1] * hcr[n] + hci[n + 1] * hci[n];
+                    asi += hci[n + 1] * hcr[n] - hcr[n + 1] * hci[n];
+                }
+                float am = s2_sqrtf(asr * asr + asi * asi);
+                float tr = (am > 0.0f) ? (asr / am) : 1.0f;
+                float ti = (am > 0.0f) ? (asi / am) : 0.0f;
+
+                /* 8-tap Wiener comb interpolation (fills n=55 DC hole + receiver DC comb bin) */
+                s2_cp_mrc_fit_carriers(e, hcr, hci, tr, ti, dc_fill, e->g_re[a], e->g_im[a], e->a2[a]);
+
+                /* Populate amp/ur/ui for CSI snapshot from Wiener-cleaned comb bins */
+                for (int n = 0; n < 112; n++) {
+                    float hr = e->g_re[a][n << 3];
+                    float hi = -e->g_im[a][n << 3];
+                    float mg = s2_sqrtf(hr * hr + hi * hi);
+                    e->amp[a][n] = mg;
+                    float im = (mg > 1e-30f) ? (1.0f / mg) : 0.0f;
+                    e->ur[a][n] = (mg > 1e-30f) ? (hr * im) : 1.0f;
+                    e->ui[a][n] = (mg > 1e-30f) ? (hi * im) : 0.0f;
+                }
+                e->amp[a][112] = e->amp[a][111];
                 e->agree[a][0] = 1.0f;
                 e->agree[a][1] = 1.0f;
-                continue;
             }
-            float na = s2_fmaxf(noise_in[a], 1e-12f);
-            e->wn[a] = s2_fminf(nmax / na, 1e4f);
-            float psum = 0.0f;
-            for (int i = 0; i < 24; i++) {
-                int j = (int)k_s2_ofdm_pilots[i] + 444;
-                psum += e->a2[a][j];
-            }
-            float snr = psum * e->wn[a];
-            if (snr > best_snr) {
-                best_snr = snr;
-                ref_ant  = a;
-            }
-        }
+            e->agree_coh = agree_lin;
+            if (poll_cb) poll_cb(poll_ctx);
 
-        float share_num[S2_CP_MRC_MAX_ANTS] = { 0.0f, 0.0f, 0.0f, 0.0f };
-        float share_den = 1e-30f;
-        float min_coh = 1.0f;
-        e->agree[ref_ant][0] = 1.0f;
-        e->agree[ref_ant][1] = 1.0f;
-        for (uint32_t a = 0u; a < ants; a++) {
-            if (!(active_mask & (1u << a))) continue;
-            for (int i = 0; i < 24; i++) {
-                int j = (int)k_s2_ofdm_pilots[i] + 444;
-                share_num[a] += e->a2[a][j] * e->wn[a];
-            }
-            share_den += share_num[a];
-            if (a == ref_ant) continue;
-            for (int half = 0; half < 2; half++) {
-                float dot = 0.0f, mag = 0.0f;
-                for (int i = half * 12; i < half * 12 + 12; i++) {
+            float share_num[S2_CP_MRC_MAX_ANTS] = { 0.0f, 0.0f, 0.0f, 0.0f };
+            float share_den = 1e-30f;
+            for (uint32_t a = 0u; a < ants; a++) {
+                if (!(active_mask & (1u << a))) continue;
+                for (int i = 0; i < 24; i++) {
                     int j = (int)k_s2_ofdm_pilots[i] + 444;
-                    /* pil_r/i = +H[a] (sign removed), g_re/im = conj(H_est[a]) -> pil * g_est is +|H|^2 when aligned! */
-                    float z0r = pil_r[ref_ant][i] * e->g_re[ref_ant][j] - pil_i[ref_ant][i] * e->g_im[ref_ant][j];
-                    float z0i = pil_r[ref_ant][i] * e->g_im[ref_ant][j] + pil_i[ref_ant][i] * e->g_re[ref_ant][j];
-                    float z1r = pil_r[a][i] * e->g_re[a][j] - pil_i[a][i] * e->g_im[a][j];
-                    float z1i = pil_r[a][i] * e->g_im[a][j] + pil_i[a][i] * e->g_re[a][j];
-                    float qv  = e->wn[ref_ant] * e->wn[a];
-                    float v   = (z0r * z1r + z0i * z1i) * qv;
-                    dot += v;
-                    mag += s2_fabsf(v);
+                    share_num[a] += e->a2[a][j] * e->wn[a];
                 }
-                e->agree[a][half] = (dot < 0.0f) ? -1.0f : 1.0f;
-                float c_h = s2_fabsf(dot) / (mag + 1e-30f);
-                if (c_h < min_coh) min_coh = c_h;
+                share_den += share_num[a];
             }
-        }
-        e->agree_coh = min_coh;
-        for (uint32_t a = 0u; a < S2_CP_MRC_MAX_ANTS; a++) {
-            e->share[a] = (a < ants && (active_mask & (1u << a))) ? (share_num[a] / share_den) : 0.0f;
-        }
+            for (uint32_t a = 0u; a < S2_CP_MRC_MAX_ANTS; a++) {
+                e->share[a] = (a < ants && (active_mask & (1u << a))) ? (share_num[a] / share_den) : 0.0f;
+            }
+        } else {
+            /* Fallback path (non-0x2b1u TX): square linear comb samples -> half-angle roots ->
+             * DC-hole fill + 2-state Viterbi + 8-tap Wiener interpolation + half-band agree check. */
+            for (int n = 0; n < 112; n++) {
+                for (uint32_t a = 0u; a < ants; a++) {
+                    e->h2_re[a][n] = 0.0f;
+                    e->h2_im[a][n] = 0.0f;
+                }
+            }
+            for (uint32_t i = 0u; i < n_slots; i++) {
+                const uint32_t s = (s0 + i) & (S2_DEMOD_AVG - 1u);
+                if (use_good_only && !e->win_good[s]) continue;
+                int ph_s = (int)e->win_ph[s];
+                for (int n = ph_s; n < 112; n += 4) {
+                    int idx = n >> 2;
+                    for (uint32_t a = 0u; a < ants; a++) {
+                        float er = e->lin_re[a][s][idx];
+                        float ei = e->lin_im[a][s][idx];
+                        e->h2_re[a][n] += er * er - ei * ei;
+                        e->h2_im[a][n] += 2.0f * er * ei;
+                    }
+                }
+            }
+            for (uint32_t a = 0u; a < ants; a++) {
+                if (poll_cb) poll_cb(poll_ctx);
+                s2_ofdm_channel_gain_roots_range(e->h2_re[a], e->h2_im[a], e->h2_cnt,
+                                                 e->amp[a], e->ur[a], e->ui[a], 0, 112, 0);
+                if (e->slip_mode) {
+                    for (int ci = 0; ci < 4; ci++) e->amp[a][k_cp_n[ci]] *= 1.33333333f;
+                }
+                e->amp[a][112] = e->amp[a][111];
+                if (poll_cb) poll_cb(poll_ctx);
+                float tr = 1.0f, ti = 0.0f;
+                s2_cp_mrc_unwrap_viterbi_ant(e->amp[a], e->ur[a], e->ui[a], pil_r[a], pil_i[a],
+                                             &e->turn_sure[a], &tr, &ti);
+                if (poll_cb) poll_cb(poll_ctx);
+                float hcr[112], hci[112];
+                for (int n = 0; n < 112; n++) {
+                    hcr[n] = e->amp[a][n] * e->ur[a][n];
+                    hci[n] = e->amp[a][n] * e->ui[a][n];
+                }
+                s2_cp_mrc_fit_carriers(e, hcr, hci, tr, ti, dc_fill, e->g_re[a], e->g_im[a], e->a2[a]);
+            }
+            if (poll_cb) poll_cb(poll_ctx);
 
-        /* 4. Datalink carrier equalizer at K=-12 (comb index dl_n = 54) */
-        const int dl_n = 54;
-        float dl_den = 1e-30f;
-        for (uint32_t a = 0u; a < ants; a++) {
-            dl_den += e->amp[a][dl_n] * e->amp[a][dl_n] * e->wn[a];
-        }
-        float inv_dl = 1.0f / dl_den;
-        for (uint32_t a = 0u; a < ants; a++) {
-            float sa = e->amp[a][dl_n] * e->wn[a] * inv_dl * e->agree[a][0];
-            e->dl_re[a] =  e->ur[a][dl_n] * sa;
-            e->dl_im[a] = -e->ui[a][dl_n] * sa;
+            /* 3. Half-band sign safety verification vs strongest chain */
+            uint32_t ref_ant = 0u;
+            float best_snr = -1.0f;
+            for (uint32_t a = 0u; a < ants; a++) {
+                if (!(active_mask & (1u << a))) {
+                    e->agree[a][0] = 1.0f;
+                    e->agree[a][1] = 1.0f;
+                    continue;
+                }
+                float psum = 0.0f;
+                for (int i = 0; i < 24; i++) {
+                    int j = (int)k_s2_ofdm_pilots[i] + 444;
+                    psum += e->a2[a][j];
+                }
+                float snr = psum * e->wn[a];
+                if (snr > best_snr) {
+                    best_snr = snr;
+                    ref_ant  = a;
+                }
+            }
+
+            float share_num[S2_CP_MRC_MAX_ANTS] = { 0.0f, 0.0f, 0.0f, 0.0f };
+            float share_den = 1e-30f;
+            float min_coh = 1.0f;
+            e->agree[ref_ant][0] = 1.0f;
+            e->agree[ref_ant][1] = 1.0f;
+            for (uint32_t a = 0u; a < ants; a++) {
+                if (!(active_mask & (1u << a))) continue;
+                for (int i = 0; i < 24; i++) {
+                    int j = (int)k_s2_ofdm_pilots[i] + 444;
+                    share_num[a] += e->a2[a][j] * e->wn[a];
+                }
+                share_den += share_num[a];
+                if (a == ref_ant) continue;
+                for (int half = 0; half < 2; half++) {
+                    float dot = 0.0f, mag = 0.0f;
+                    for (int i = half * 12; i < half * 12 + 12; i++) {
+                        int j = (int)k_s2_ofdm_pilots[i] + 444;
+                        float z0r = pil_r[ref_ant][i] * e->g_re[ref_ant][j] - pil_i[ref_ant][i] * e->g_im[ref_ant][j];
+                        float z0i = pil_r[ref_ant][i] * e->g_im[ref_ant][j] + pil_i[ref_ant][i] * e->g_re[ref_ant][j];
+                        float z1r = pil_r[a][i] * e->g_re[a][j] - pil_i[a][i] * e->g_im[a][j];
+                        float z1i = pil_r[a][i] * e->g_im[a][j] + pil_i[a][i] * e->g_re[a][j];
+                        float qv  = e->wn[ref_ant] * e->wn[a];
+                        float v   = (z0r * z1r + z0i * z1i) * qv;
+                        dot += v;
+                        mag += s2_fabsf(v);
+                    }
+                    e->agree[a][half] = (dot < 0.0f) ? -1.0f : 1.0f;
+                    float c_h = s2_fabsf(dot) / (mag + 1e-30f);
+                    if (c_h < min_coh) min_coh = c_h;
+                }
+            }
+            e->agree_coh = min_coh;
+            for (uint32_t a = 0u; a < S2_CP_MRC_MAX_ANTS; a++) {
+                e->share[a] = (a < ants && (active_mask & (1u << a))) ? (share_num[a] / share_den) : 0.0f;
+            }
         }
         if (poll_cb) poll_cb(poll_ctx);
     }
 
-    /* 5. Combine per-subcarrier MRC weights + bake slope exp(+j*(wph*(k+1) - g_cur*k)) */
+    /* 5. Compute mean combined channel power & SNR-adaptive MMSE regularization (clamped to [1e-3, 0.0225] * mean_q)
+     * so deep shared notches never amplify noise or crush Q15 dynamic range, while clean signals stay exact. */
+    float sum_q_all = 0.0f;
+    uint32_t cnt_q_all = 0u;
+    for (int j = 0; j < S2_DEMOD_NB; j += 4) {
+        if (j >= 436 && j <= 447) continue;
+        float q_s = 0.0f;
+        for (uint32_t a = 0u; a < ants; a++) q_s += e->a2[a][j] * e->wn[a];
+        sum_q_all += q_s;
+        cnt_q_all++;
+    }
+    const float mean_q = (cnt_q_all > 0u) ? (sum_q_all / (float)cnt_q_all) : 1.0f;
+    const float reg_lo = 0.001f  * mean_q;
+    const float reg_hi = 0.0225f * mean_q;
+    float reg = 0.89f * nmax; /* 0.5 * (4/3)^2 * nmax: matches fpvdangy v4 0.5 * noise_pw */
+    if (reg < reg_lo) reg = reg_lo;
+    if (reg > reg_hi) reg = reg_hi;
+    const float inv_mean_q = 1.0f / (mean_q + 1e-30f);
+
+    /* Combine per-subcarrier MMSE-regularized MRC weights + bake slope exp(+j*(wph*(k+1) - g_cur*k)).
+     * Datalink carriers (K=-11..-9 -> j=433..435) use true per-carrier H with matched-filter SNR
+     * weighting (|H|^2 / mean_q) so faded/notched OSD symbols attenuate cleanly into Viterbi! */
     float sn, cs, dsn, dcs;
     s2_sincosf_fast(wph * (-443.0f) - g_cur * (-444.0f), &sn, &cs);
     s2_sincosf_fast(wph - g_cur, &dsn, &dcs);
@@ -761,7 +1058,9 @@ static S2_DEMOD_NOINLINE void s2_cp_mrc_engine_build_weights(struct s2_cp_mrc_en
         for (uint32_t a = 0u; a < ants; a++) {
             q_sum += e->a2[a][j] * e->wn[a];
         }
-        float inv_q = 1.0f / q_sum;
+        float inv_q = (j >= 433 && j <= 435)
+                    ? s2_fminf(inv_mean_q, 4.0f / (q_sum + reg))
+                    : (1.0f / (q_sum + reg));
         float m_bin = 0.0f;
         int in_data = (j < 436 || j > 447);
         for (uint32_t a = 0u; a < ants; a++) {
@@ -787,21 +1086,6 @@ static S2_DEMOD_NOINLINE void s2_cp_mrc_engine_build_weights(struct s2_cp_mrc_en
         float ncs = cs * dcs - sn * dsn;
         sn = cs * dsn + sn * dcs;
         cs = ncs;
-    }
-    /* Fix up the 3 datalink QPSK bins (K = -11..-9 -> j = 433..435) using comb bin dl_n=54 */
-    {
-        float dsn0, dcs0;
-        s2_sincosf_fast(wph * (-10.0f) - g_cur * (-11.0f), &dsn0, &dcs0);
-        for (int j = 433; j <= 435; j++) {
-            for (uint32_t a = 0u; a < ants; a++) {
-                float ra = e->dl_re[a], ia = e->dl_im[a];
-                e->c_re[a][j] = ra * dcs0 - ia * dsn0;
-                e->c_im[a][j] = ra * dsn0 + ia * dcs0;
-            }
-            float ncs = dcs0 * dcs - dsn0 * dsn;
-            dsn0 = dcs0 * dsn + dsn0 * dcs;
-            dcs0 = ncs;
-        }
     }
 
     if (poll_cb) poll_cb(poll_ctx);

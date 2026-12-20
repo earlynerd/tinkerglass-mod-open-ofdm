@@ -121,6 +121,7 @@ _Static_assert(sizeof(struct s2_ofdm_telem) == 128u, "s2_ofdm_telem size");
 #define S2_OFDM_SYM_FLAG_LOCK_RESET   (1u << 2)
 #define S2_OFDM_SYM_FLAG_SKIP         (1u << 3) /* first packet after a catch-up or skip-ahead bank jump */
 #define S2_OFDM_SYM_FLAG_4ANT_MRC     (1u << 4) /* 4-antenna per-subcarrier CEVA-XC MRC active */
+#define S2_OFDM_SYM_FLAG_AXES         (1u << 5) /* inner_q15 carries signed Q15 axes share [-32767..+32767] */
 
 struct s2_ofdm_sym_pkt {
     uint16_t magic;       /* +0x00: S2_OFDM_SYM_PKT_MAGIC (0x5348) */

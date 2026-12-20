@@ -11,9 +11,25 @@
 #endif
 
 #define FLY_MAX        30
-#define BAD_SYM        0.016f
+#define BAD_SYM        0.05f   /* -13.0 dB EVM (was 0.016 = -18 dB, which dropped watchable weak frames!) */
+#define BAD_SEQ        0.085f  /* -10.7 dB EVM when SEQ_SYNC/SEQ_FILL header sequences are locked */
+#define SEQ_KEEP       80000   /* keep sequence mode active for ~3 s after last confirmed SEQ_SYNC header */
 #define S2_GAP_MOST    4096u
 #define S2_LOCK_WINDOW 256u
+
+/* Deterministic BPSK real-axis header/filler sign patterns across active carriers k=-444..+444
+ * (bit j set => -1, clear => +1; SEQ_FILL = header 0,1,4..16 + mid-frame fillers, SEQ_SYNC = header sym 3).
+ * Hard-sign correlation over ~744 data carriers gives +28 dB gain (<1e-11 false alarm at |r| >= 0.25). */
+static const uint32_t SEQ_NEG[2][(OFDM_EQ_NB + 31) / 32] = {
+    { 0x7faf0a14u, 0x9363d294u, 0x2b073e69u, 0x1162841du, 0x1b3372a0u, 0x11260c0du, 0xd3b373a3u,
+      0xeddae0c0u, 0x69d7cbd7u, 0x1b77dab4u, 0x076ac187u, 0x64c8d0a0u, 0x84090303u, 0xdd1beec9u,
+      0x956b870eu, 0x54ec9c69u, 0x844d8b03u, 0x975fefdau, 0x79976bc3u, 0xee98241du, 0x72e0b177u,
+      0xf9f2e59au, 0x163861d7u, 0x7debe689u, 0x59e78f1eu, 0xe8906087u, 0x0d0a1377u, 0x0055ea84u },
+    { 0x18102264u, 0xf9fbdd99u, 0x8d20e978u, 0x040a9d12u, 0x872effc7u, 0xa54ab7c7u, 0x78d3bfd7u,
+      0x91bb562cu, 0x0cb9db1cu, 0xf37edf16u, 0x44a95838u, 0xeb7efd72u, 0xbd5285a1u, 0x1a7c140au,
+      0xb95818b3u, 0xe160ebddu, 0x1c12af74u, 0x99b3441au, 0x9db9f958u, 0x951a9f16u, 0x7ec7264eu,
+      0xd1a3c72eu, 0x95b9db3cu, 0x6ce1428fu, 0xf3e7cf36u, 0xd5a95a3cu, 0x128624ebu, 0x00abf548u }
+};
 
 #define BIN(k)         ((k) + 513)
 #define CARRIER(j)     ((j) - 513)
@@ -382,6 +398,11 @@ struct ofdm_frontend {
     int                rows_emitted;
     int                in_frame;
     int                special_run;
+    int                seq_on;
+    int                seq_run;
+    int                seq_not;
+    int                seq_left;
+    uint64_t           sync_at;
     int                have_start;
     uint64_t           frame_start;
     unsigned           cycle;
@@ -460,7 +481,11 @@ static void fe_start_frame(ofdm_frontend_t *fe, uint64_t s, int picture) {
     const int le = m->long_every, cyc = ofdm_mode_cycle(m);
     const uint64_t start = s >= 15 ? s - 15 : 0;
     const uint64_t gap = fe->have_start ? start - fe->frame_start : 0;
-    int seen = (fe->special_run == 13 && s >= 15);
+    int seen = (fe->special_run == 13 && s >= 15), sync_hdr = 0;
+    if (fe->seq_left > 0) {
+        sync_hdr = (s >= 15 && fe->sync_at == s - 11u);
+        seen = sync_hdr;
+    }
     const int long_hdr = (fe->vtx_mode.said == m && m->picture_from > MR_SHORT_TO);
     const uint64_t own_span = long_hdr ? (uint64_t)(m->frame - (m->picture_from - 16)) : (uint64_t)OFDM_HEADER_SPAN;
     if (seen && fe->have_start && gap < own_span) {
@@ -469,7 +494,7 @@ static void fe_start_frame(ofdm_frontend_t *fe, uint64_t s, int picture) {
     }
     const int fits = whole_frames_band(gap, fe->band);
     int moved = 0;
-    if (seen && fe->rhythm && !fits && gap < 64ULL * (uint64_t)cyc) {
+    if (seen && !sync_hdr && fe->rhythm && !fits && gap < 64ULL * (uint64_t)cyc) {
         if (late_header(m, gap)) {
             seen = 0;
         } else {
@@ -514,6 +539,10 @@ ofdm_frontend_t *ofdm_frontend_create(ofdm_band_t band) {
     if (!fe) return NULL;
     fe->band = band;
     fe->evm_acc = -1.0;
+    {
+        const char *env_seq = getenv("OFDM_SEQ");
+        fe->seq_on = (!env_seq || atoi(env_seq) != 0) ? 1 : 0;
+    }
 
     fe->cells = (uint8_t *)malloc(OFDM_MAX_STREAM);
     fe->kinds.came_n = 64u;
@@ -579,6 +608,10 @@ void ofdm_frontend_push_s2_pkt(ofdm_frontend_t *fe, uint32_t sym_idx, uint8_t ph
     if (flags & 4u) { /* S2_OFDM_SYM_FLAG_LOCK_RESET */
         fe->in_frame     = 0;
         fe->special_run  = 0;
+        fe->seq_run      = 0;
+        fe->seq_not      = 0;
+        fe->seq_left     = 0;
+        fe->sync_at      = 0;
         fe->have_start   = 0;
         fe->rhythm       = 0;
         fe->fly          = 0;
@@ -609,18 +642,27 @@ void ofdm_frontend_push_s2_pkt(ofdm_frontend_t *fe, uint32_t sym_idx, uint8_t ph
     fe->acq_pil  = fe->locked ? 0.95f : 0.0f;
     fe->acq_hole = fe->locked ? 0.02f : 0.0f;
 
-    /* Unpack 889 4-bit 16-QAM nibbles into fe->eq_qcode[B0..END_BIN-1] and compute exact
-     * full-carrier inner-ring share over all ~744 data carriers (eliminating 40-bin jitter). */
+    /* Unpack 889 4-bit 16-QAM nibbles into fe->eq_qcode[B0..END_BIN-1], compute exact full-carrier
+     * inner-ring share, and correlate I-axis hard signs against SEQ_FILL / SEQ_SYNC (~744 carriers). */
     uint32_t in_cnt = 0u;
+    int32_t  seq0_acc = 0, seq1_acc = 0;
     for (int j = 0; j < OFDM_EQ_NB; j++) {
         const uint8_t b = (j & 1) ? (uint8_t)(nib[j >> 1] >> 4) : (uint8_t)(nib[j >> 1] & 0x0fu);
         const int idx = B0 + j;
         fe->eq_qcode[idx] = b;
-        if (g_lay.all_data[idx] && (b & 0x0cu) == 0u) in_cnt++;
+        if (g_lay.all_data[idx]) {
+            if ((b & 0x0cu) == 0u) in_cnt++;
+            const uint32_t pos  = (uint32_t)(b & 1u);
+            const uint32_t neg0 = (SEQ_NEG[0][j >> 5] >> (j & 31)) & 1u;
+            const uint32_t neg1 = (SEQ_NEG[1][j >> 5] >> (j & 31)) & 1u;
+            seq0_acc += ((pos ^ neg0) != 0u) ? 1 : -1;
+            seq1_acc += ((pos ^ neg1) != 0u) ? 1 : -1;
+        }
     }
     const float inner = (g_lay.n_all_data > 0)
                       ? ((float)in_cnt / (float)g_lay.n_all_data)
-                      : ((float)inner_q15 / 32768.0f);
+                      : ((flags & 32u) ? 0.25f : ((float)inner_q15 / 32768.0f));
+    const float axes  = (flags & 32u) ? ((float)(int16_t)inner_q15 / 32767.0f) : 0.0f;
 
     if (dl_iq) {
         ofdm_cf_t dlc[3];
@@ -632,8 +674,20 @@ void ofdm_frontend_push_s2_pkt(ofdm_frontend_t *fe, uint32_t sym_idx, uint8_t ph
     }
 
     sk_came(&fe->kinds, s, band_pwr);
-    const shares_t sh = { inner, 0.0f };
-    const int picture = sk_picture(&fe->kinds, s, sh);
+    const shares_t sh = { inner, axes };
+    int picture = sk_picture(&fe->kinds, s, sh);
+    const int seq_thr = g_lay.n_all_data / 4; /* |r| >= 0.25 over ~744 carriers (~6.8 sigma, <1e-11 FAR) */
+    const int is_fill = (fe->seq_on && seq_thr > 0 && abs(seq0_acc) >= seq_thr) ? 1 : 0;
+    const int is_sync = (fe->seq_on && seq_thr > 0 && abs(seq1_acc) >= seq_thr) ? 1 : 0;
+    if (fe->seq_on) {
+        fe->seq_run = is_fill ? (fe->seq_run + 1) : 0;
+        if (is_sync) fe->sync_at = s + 1u;
+        if (fe->seq_run == 12 && fe->sync_at == s - 11u) fe->seq_left = SEQ_KEEP;
+        else if (fe->seq_left > 0) fe->seq_left--;
+        fe->seq_not = (axes > 0.7f && !is_fill && !is_sync) ? (fe->seq_not + 1) : 0;
+        if (fe->seq_not >= 4) fe->seq_left = 0;
+        if (fe->seq_left > 0) picture = !(is_fill || is_sync);
+    }
     const double err = (double)evm_q15 / 32768.0;
     if (picture && good) {
         const double div = fe->frame_sched ? 256.0 : 64.0;
@@ -651,13 +705,21 @@ void ofdm_frontend_push_s2_pkt(ofdm_frontend_t *fe, uint32_t sym_idx, uint8_t ph
     if (fe->in_frame && s >= fe->frame_start + (uint64_t)m->picture_from) {
         const int noise = inner > SK_NOISE;
         fe->frame_syms++;
-        if (fe->frame_sched && err > (double)BAD_SYM) fe->frame_bad++;
+        const double bad_thr = (fe->seq_left > 0) ? (double)BAD_SEQ : (double)BAD_SYM;
+        if (fe->frame_sched && err > bad_thr) fe->frame_bad++;
         if (noise) fe->frame_noise++;
         ps_symbol(&fe->picture, (int)(s - fe->frame_start), picture, sk_quiet(&fe->kinds));
         const place_t at_p = (fe->picture.run < 3) ? PLACE_BEFORE
                            : (s + 2 < fe->frame_start + (uint64_t)m->frame) ? PLACE_INSIDE : PLACE_END;
-        if (s >= fe->frame_start + (uint64_t)fe->picture.from &&
-            sk_picture_cells(&fe->kinds, s, sh, at_p, s2_own_const, &inner)) {
+        int take_cells;
+        if (fe->seq_left > 0) {
+            if (is_fill || is_sync || axes > 0.7f) take_cells = 0;
+            else if (at_p != PLACE_BEFORE || fe->picture.run > 1 || m->picture_from <= MR_SHORT_TO) take_cells = 1;
+            else take_cells = sk_picture_cells(&fe->kinds, s, sh, at_p, s2_own_const, &inner);
+        } else {
+            take_cells = sk_picture_cells(&fe->kinds, s, sh, at_p, s2_own_const, &inner);
+        }
+        if (s >= fe->frame_start + (uint64_t)fe->picture.from && take_cells) {
             fe_take_cells(fe, (int)(ph & 3u));
         }
 

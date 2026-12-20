@@ -971,6 +971,9 @@ static int s2_demod_ap_process_bank(uint32_t b, uint32_t ants, int allow_sync_wa
             if (g_ofdm_dem.pow_avg > 1.0f) {
                 g_ofdm_dem.pow_avg *= bm->w_sc_ratio * bm->w_sc_ratio;
             }
+            if (g_ofdm_dem.pil_q8_avg > 1.0f) {
+                g_ofdm_dem.pil_q8_avg *= bm->w_sc_ratio;
+            }
             bm->w_sc_ratio = 1.0f;
         }
         for (uint32_t f = 0u; f < bm->n_syms; f++) {
@@ -1109,6 +1112,13 @@ static int s2_demod_ap_process_bank(uint32_t b, uint32_t ants, int allow_sync_wa
             uint32_t w_addr    = DEM_SRAM_W(next_slot);
             uint32_t w_bytes   = (ants == 4u) ? 16384u : 8192u;
             int rebake = ((rflags & S2_CP_MRC_REQ_BUILD) == 0u) ? 1 : 0;
+            {
+                float f_dc = (float)g_ap_csi_nco_hz * (1024.0f / 27000000.0f);
+                float k_dc = f_dc - 1.0f - (float)g_ap_mrc_fb.sh;
+                while (k_dc >=  512.0f) k_dc -= 1024.0f;
+                while (k_dc <  -512.0f) k_dc += 1024.0f;
+                g_ap_mrc_fb.dc_bin = (g_ap_csi_nco_hz != 0) ? k_dc : 999.0f;
+            }
             s2_cp_mrc_engine_build_weights(&g_ap_mrc_fb, rebake, avg_g, g_ofdm_dem.clip_mask,
                                            g_ofdm_dem.noise, g_ofdm_dem.pref_re, g_ofdm_dem.pref_im,
                                            (int16_t *)(uintptr_t)w_addr, (s2_cp_mrc_poll_fn)0, (void *)0);
@@ -2834,16 +2844,46 @@ static void handle_usb_cmd(const struct s2_usb_cmd *c)
                         ov_lo = ((fe.over_a3 & 0xffffu) > (fe.over_a2 & 0xffffu)) ? (fe.over_a3 & 0xffffu) : (fe.over_a2 & 0xffffu);
                         ov_hi = ((fe.over_a3 >> 16) > (fe.over_a2 >> 16)) ? (fe.over_a3 >> 16) : (fe.over_a2 >> 16);
                     }
-                    fe.agc_a2.settle_hold = 0u;
-                    fe.agc_a2.lna_cd      = 0u;
-                    int changed = agc_peaks
+                    int changed = 0;
+                    if (fe.fmt_4x8b && s2_amt_lite_active()) {
+                        struct s2_agc_ch *chs[4] = { &fe.agc_a0, &fe.agc_a1, &fe.agc_a2, &fe.agc_a3 };
+                        const uint32_t rm[4] = { fe.rms_a0, fe.rms_a1, fe.rms_a2, fe.rms_a3 };
+                        const uint32_t pk[4] = { fe.peak_a0, fe.peak_a1, fe.peak_a2, fe.peak_a3 };
+                        const uint32_t ov[4] = { fe.over_a0, fe.over_a1, fe.over_a2, fe.over_a3 };
+                        int chg[4] = { 0, 0, 0, 0 };
+                        for (uint32_t a = 0u; a < 4u; a++) {
+                            chs[a]->settle_hold  = 0u;
+                            chs[a]->lna_cd       = 0u;
+                            chs[a]->panic_streak = 3u;
+                            chg[a] = agc_peaks
+                                   ? s2_agc_ch_tick_peaks_dt(chs[a], rm[a] * S2_AGC_8B_RMS_MUL, ov[a], 1u)
+                                   : s2_agc_ch_tick(chs[a], rm[a] * S2_AGC_8B_RMS_MUL, pk[a] * S2_AGC_8B_PK_MUL);
+                        }
+                        if (chg[0] || chg[1]) {
+                            s2_auto_apply_gain_pair(0x03u, fe.agc_a0.gain_db, fe.agc_a1.gain_db);
+                            fe.agc_updates++;
+                            changed = 1;
+                        }
+                        if (chg[2] || chg[3]) {
+                            s2_auto_apply_gain_pair(0x0cu, fe.agc_a2.gain_db, fe.agc_a3.gain_db);
+                            fe.agc_updates++;
+                            changed = 1;
+                        }
+                    } else {
+                        fe.agc_a2.settle_hold  = 0u;
+                        fe.agc_a2.lna_cd       = 0u;
+                        fe.agc_a2.panic_streak = 3u;
+                        changed = agc_peaks
                                 ? s2_agc_ch_tick_peaks_dt(&fe.agc_a2, rms_c, ov_lo | (ov_hi << 16), 1u)
                                 : s2_agc_ch_tick(&fe.agc_a2, rms_c, pk_c);
+                        if (changed) {
+                            fe.agc_a0.gain_db = fe.agc_a1.gain_db = fe.agc_a3.gain_db = fe.agc_a2.gain_db;
+                            fe.agc_a0.lna_high = fe.agc_a1.lna_high = fe.agc_a3.lna_high = fe.agc_a2.lna_high;
+                            s2_auto_apply_gain(fe.ant_mask, fe.agc_a2.gain_db);
+                            fe.agc_updates++;
+                        }
+                    }
                     if (!changed) break;
-                    fe.agc_a0.gain_db = fe.agc_a1.gain_db = fe.agc_a3.gain_db = fe.agc_a2.gain_db;
-                    fe.agc_a0.lna_high = fe.agc_a1.lna_high = fe.agc_a3.lna_high = fe.agc_a2.lna_high;
-                    s2_auto_apply_gain(fe.ant_mask, fe.agc_a2.gain_db);
-                    fe.agc_updates++;
                     uint32_t t_set = cm7_cycles();
                     while ((uint32_t)(cm7_cycles() - t_set) < 12u * 416000u) {
                         (void)s2_dwc3_poll(&g_usb);
@@ -2857,7 +2897,7 @@ static void handle_usb_cmd(const struct s2_usb_cmd *c)
                 uint32_t wr_p = s2_rxdfe_write_ptr();
                 if (wr_p >= rx_ring_base && wr_p < rx_ring_base + rx_ring_len) {
                     uint32_t wr_s = ((wr_p - rx_ring_base) >> 3) & ring_mask;
-                    if (((wr_s - rd_samp) & ring_mask) >= 6u * S2_OFDM_TSYM) {
+                    if (((wr_s - rd_samp) & ring_mask) >= 18u * S2_OFDM_TSYM) {
                         cm7_dsb();
                         if (s2_auto_cp_acquire(&fe, rx_ring_base, ring_mask, rd_samp, &rd_samp, wr_s)) {
                             s2_dsp_nco_set_hz_q4((fe.nco_init_hz - fe.nco_hz) << 4);
@@ -3176,16 +3216,26 @@ static void handle_usb_cmd(const struct s2_usb_cmd *c)
                         fe.cp_builds   = mc->build_cnt;
                     }
                     fe.share_q8 = g_ap_share_q8;
-                    uint32_t prev_lna_high = fe.agc_a2.lna_high;
+                    uint32_t prev_lna_mask = (fe.agc_a0.lna_high ? 1u : 0u) |
+                                             (fe.agc_a1.lna_high ? 2u : 0u) |
+                                             (fe.agc_a2.lna_high ? 4u : 0u) |
+                                             (fe.agc_a3.lna_high ? 8u : 0u);
                     uint32_t wr_p_fe = s2_rxdfe_write_ptr();
                     uint32_t wr_s_fe = (wr_p_fe >= rx_ring_base && wr_p_fe < rx_ring_base + rx_ring_len)
                                        ? (((wr_p_fe - rx_ring_base) >> 3) & ring_mask) : rd_samp;
-                    if (!ring_lapped && !jump_reanchor && g_ofdm_dem.locked && g_ofdm_dem.bad_streak < 384u && low_cp_chunks < 80u) {
+                    const uint32_t max_bad    = (g_ofdm_dem.weights_valid && g_ofdm_dem.sym_in >= 2048u) ? 38400u : 384u;
+                    const uint32_t max_low_cp = (g_ofdm_dem.weights_valid && g_ofdm_dem.sym_in >= 2048u) ? 1200u : 80u;
+                    if (!ring_lapped && !jump_reanchor && g_ofdm_dem.locked &&
+                        g_ofdm_dem.bad_streak < max_bad && low_cp_chunks < max_low_cp) {
                         uint32_t dummy_rd = rd_samp;
-                        fe.allow_acq = 0u; /* Never waste 180 us in s2_auto_cp_acquire while locked! */
+                        fe.allow_acq = 0u; /* Never waste CP-acq time while locked/coasting! */
                         s2_auto_fe_tick(&fe, rx_ring_base, ring_mask, chunk_start_samp, &dummy_rd, wr_s_fe,
                                         overruns, proc_us, sent_chunks + 1u);
-                        if (fe.agc_a2.lna_high != prev_lna_high) {
+                        uint32_t cur_lna_mask = (fe.agc_a0.lna_high ? 1u : 0u) |
+                                                (fe.agc_a1.lna_high ? 2u : 0u) |
+                                                (fe.agc_a2.lna_high ? 4u : 0u) |
+                                                (fe.agc_a3.lna_high ? 8u : 0u);
+                        if (cur_lna_mask != prev_lna_mask) {
                             /* LNA regime switch shifts carrier phase: slope-preserving pref reseed + flush
                              * pre-switch CP ring slots; normal VGA gain steps scale smoothly without reseeding! */
                             g_ofdm_dem.reseed_pending = 1u;
@@ -3209,7 +3259,7 @@ static void handle_usb_cmd(const struct s2_usb_cmd *c)
                         }
                     } else {
                         uint32_t old_rd  = rd_samp;
-                        uint32_t fe_base = ring_lapped ? (((wr_s_fe - 6u * stride) & ring_mask) & ~3u) : chunk_start_samp;
+                        uint32_t fe_base = ring_lapped ? (((wr_s_fe - 18u * stride) & ring_mask) & ~3u) : chunk_start_samp;
                         fe.allow_acq = (relock_cd == 0u) ? 1u : 0u;
                         s2_auto_fe_tick(&fe, rx_ring_base, ring_mask, fe_base, &rd_samp, wr_s_fe,
                                         overruns, proc_us, sent_chunks + 1u);

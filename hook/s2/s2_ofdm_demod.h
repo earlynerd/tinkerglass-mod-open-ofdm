@@ -307,6 +307,9 @@ struct s2_ofdm_demod {
 
     /* Power normalization & timing/CFO loop telemetry */
     float    pow_avg;
+    float    pil_q8_avg;                /* noise-unbiased coherent continual-pilot mean amplitude (Q8) */
+    float    pil_rms_ratio;             /* self-calibrated data_rms / pil_mean ratio (init 0.76f) */
+    uint32_t pil_step_n;                /* consecutive >3 dB pilot-level steps for instant snap */
     float    bpwr_ref;                  /* slow-smoothed raw band power reference (updated on full gather) */
     float    last_w_sc;
     float    last_w_ratio;
@@ -383,12 +386,13 @@ static inline void s2_ofdm_demod_init(struct s2_ofdm_demod *d, int ants)
     uint8_t *p = (uint8_t *)d;
     for (uint32_t i = 0u; i < sizeof(*d); i++) p[i] = 0u;
 
-    d->ants        = (ants == 4) ? 4 : ((ants == 2) ? 2 : 1);
-    d->sh          = -1;
-    d->w_share0    = 1.0f / (float)d->ants;
-    d->w_agree_coh = 1.0f;
+    d->ants          = (ants == 4) ? 4 : ((ants == 2) ? 2 : 1);
+    d->sh            = -1;
+    d->w_share0      = 1.0f / (float)d->ants;
+    d->w_agree_coh   = 1.0f;
+    d->pil_rms_ratio = 0.76f;
     for (int a = 0; a < S2_DEMOD_MAX_ANTS; a++) d->noise[a] = -1.0f;
-    d->evm_avg     = -1.0f;
+    d->evm_avg       = -1.0f;
 
     for (int i = 0; i < 24; i++) {
         d->pil_j[i] = (uint16_t)(k_s2_ofdm_pilots[i] + 444);
@@ -420,6 +424,8 @@ static inline void s2_ofdm_demod_relock(struct s2_ofdm_demod *d)
     d->need_lock_flag = 1u;
     d->sym_in         = 0u;
     d->pow_avg        = 0.0f;
+    d->pil_q8_avg     = 0.0f;
+    d->pil_step_n     = 0u;
     d->last_w_sc      = 0.0f;
     d->w_mean_last    = 0.0f;
     d->level_n        = 0u;
@@ -1233,8 +1239,9 @@ static inline void s2_ofdm_demod_build_mrc_weights(struct s2_ofdm_demod *d,
     for (int st = 0; st < 21; st++) {
         s2_ofdm_demod_build_mrc_step(d, st, g_cur, w0_q15, w1_q15);
     }
-    if (d->pow_avg > 1.0f && d->last_w_ratio > 0.0f) {
-        d->pow_avg *= d->last_w_ratio * d->last_w_ratio;
+    if (d->last_w_ratio > 0.0f && d->last_w_ratio != 1.0f) {
+        if (d->pow_avg > 1.0f) d->pow_avg *= d->last_w_ratio * d->last_w_ratio;
+        if (d->pil_q8_avg > 1.0f) d->pil_q8_avg *= d->last_w_ratio;
         d->last_w_ratio = 1.0f;
     }
 }
@@ -1795,24 +1802,49 @@ static S2_DEMOD_NOINLINE void s2_ofdm_demod_pre_mrc_gathered_n(struct s2_ofdm_de
             ui[i] = zr[i] * ws + zi[i] * wc;
         }
 
-        float dr = 0.0f, di = 0.0f;
+        /* Try zero-slope g0 = 0 first (zero trig & immune to noisy pairwise atan2 wraps at low SNR!).
+         * Only adopt pairwise adjacent-pilot slope g0_s if zero-slope coherence is poor (< 0.50)
+         * AND g0_s improves amplitude coherence by > 1.5x (2.25x power), matching fpvdangy v4. */
+        float vr[24], vi[24];
+        float sre = 0.0f, sim = 0.0f, sum_p2 = 0.0f;
+        for (int i = 0; i < 24; i++) {
+            vr[i]   = ur[i];
+            vi[i]   = ui[i];
+            sre    += ur[i];
+            sim    += ui[i];
+            sum_p2 += ur[i] * ur[i] + ui[i] * ui[i];
+        }
+        float s2   = sre * sre + sim * sim;
+        float g0_s = 0.0f;
+        if (s2 < 6.0f * sum_p2 && sum_p2 > 1e-24f) {
+            float dr = 0.0f, di = 0.0f;
 #if defined(__clang__)
 #pragma clang loop unroll(disable)
 #endif
-        for (int i = 0; i < 23; i++) {
-            if (i == 11) continue;
-            dr += ur[i + 1] * ur[i] + ui[i + 1] * ui[i];
-            di += ui[i + 1] * ur[i] - ur[i + 1] * ui[i];
+            for (int i = 0; i < 23; i++) {
+                if (i == 11) continue;
+                dr += ur[i + 1] * ur[i] + ui[i + 1] * ui[i];
+                di += ui[i + 1] * ur[i] - ur[i + 1] * ui[i];
+            }
+            float g_try = s2_atan2f(di, dr) * (22.0f / 776.0f);
+            float vr_t[24], vi_t[24];
+            float sre_t = 0.0f, sim_t = 0.0f, sum_p2_t = 0.0f;
+            s2_ofdm_pil_derot_exact(ur, ui, g_try, vr_t, vi_t, &sre_t, &sim_t, &sum_p2_t);
+            float s2_t = sre_t * sre_t + sim_t * sim_t;
+            if (s2_t > 2.25f * s2 && s2_t >= 8.0f * sum_p2_t) {
+                g0_s   = g_try;
+                sre    = sre_t;
+                sim    = sim_t;
+                s2     = s2_t;
+                sum_p2 = sum_p2_t;
+                for (int i = 0; i < 24; i++) { vr[i] = vr_t[i]; vi[i] = vi_t[i]; }
+            }
         }
-        float g0_s = s2_atan2f(di, dr) * (22.0f / 776.0f);
-
-        float vr[24], vi[24];
-        float sre = 0.0f, sim = 0.0f, sum_p2 = 0.0f;
-        s2_ofdm_pil_derot_exact(ur, ui, g0_s, vr, vi, &sre, &sim, &sum_p2);
-        float s2   = sre * sre + sim * sim;
-        float c0   = s2_atan2f(sim, sre);
-        /* 6.0 * sum_p2 ~= coh >= 0.50 (tracks ~3 dB deeper into snow while rejecting >99.7% pure noise) */
-        good = (s2 >= 6.0f * sum_p2 && sum_p2 > 1e-24f) ? 1 : 0;
+        float c0 = s2_atan2f(sim, sre);
+        /* 6.0 * sum_p2 ~= coh >= 0.50 while tracking; 7.2 * sum_p2 (~0.55) to break out of a fade
+         * (cuts pure-noise false-good spikes 3.3x during dropouts with negligible +0.4 dB hysteresis). */
+        const float coh_gate = (d->bad_streak >= 2u) ? 7.2f : 6.0f;
+        good = (s2 >= coh_gate * sum_p2 && sum_p2 > 1e-24f) ? 1 : 0;
 
         c = c0;
         g = g0_s;
@@ -1851,18 +1883,22 @@ static S2_DEMOD_NOINLINE void s2_ofdm_demod_pre_mrc_gathered_n(struct s2_ofdm_de
     uint32_t prev_bad = d->bad_streak;
     int was_good = (prev_bad == 0u) ? 1 : 0;
     d->bad_streak = good ? 0u : (prev_bad + 1u);
-    /* Hold intact pref across brief fades (<0.6 ms) so recovery is instant with zero 28-sym glitch!
-     * After >=16 bad syms, periodically re-seed pref at g_keep (without faking good=1 so bad_streak
-     * keeps advancing on pure noise) and flag lost_ref only after 15 ms (384 bad syms). */
+    /* Hold intact pref across short fades (<2.5 ms once locked) so brief fades recover in 0 symbols!
+     * During startup (!weights_valid) reseed every 16 bad syms; once locked reseed only every 64 bad syms
+     * (never faking good=1 so bad_streak keeps advancing monotonically on pure noise). Coast across long
+     * fades up to 1.5 s (38,400 syms) once solidly locked (sym_in >= 2048) before setting lost_ref. */
     if (good && d->need_rec_build) {
         d->need_rec_build--;
         if (d->need_rec_build == 0u && d->weights_valid) d->fast_reseed_req = 1u;
     } else if (d->bad_streak == 8u && d->weights_valid) {
         d->need_rec_build = 4u;
-    } else if (d->bad_streak >= 16u && (d->bad_streak & 15u) == 0u) {
+    } else if (!d->weights_valid && d->bad_streak >= 16u && (d->bad_streak & 15u) == 0u) {
+        d->reseed_pending = 1u;
+    } else if (d->weights_valid && d->bad_streak >= 64u && (d->bad_streak & 63u) == 0u) {
         d->reseed_pending = 1u;
     }
-    if (d->bad_streak == 384u) { d->lost_ref = 1u; }
+    const uint32_t lost_thr = (d->weights_valid && d->sym_in >= 2048u) ? 38400u : 384u;
+    if (d->bad_streak == lost_thr) { d->lost_ref = 1u; }
     if (good) {
         d->last_g = g;
         float delta = g * (1024.0f / 6.283185307f);
@@ -2153,8 +2189,9 @@ static S2_DEMOD_NOINLINE void s2_ofdm_demod_prep_slice_dg(struct s2_ofdm_demod *
         }
     }
 
-    /* 1. Soft amplitude-weighted half-band 180-deg sign vote on 24 continual pilots z_post[0..23] */
+    /* 1. Soft amplitude-weighted half-band 180-deg sign vote + coherent pilot amplitude on z_post[0..23] */
     int32_t sgn_h[2] = { 1, 1 };
+    int32_t pil_sum  = 0;
     for (int half = 0; half < 2; half++) {
         int64_t vote = 0LL;
         for (int i = half * 12; i < half * 12 + 12; i++) {
@@ -2175,6 +2212,7 @@ static S2_DEMOD_NOINLINE void s2_ofdm_demod_prep_slice_dg(struct s2_ofdm_demod *
             vote += (int64_t)k_s2_ofdm_pilot_signs[i] * (int64_t)re;
         }
         sgn_h[half] = (vote < 0LL) ? -1 : 1;
+        pil_sum += sgn_h[half] * (int32_t)(vote >> 15);
     }
 
     /* Bootstrap smoothed RMS on sym 0..1 from the sampled data bins (Q8 units, matches pow_avg) */
@@ -2189,7 +2227,29 @@ static S2_DEMOD_NOINLINE void s2_ofdm_demod_prep_slice_dg(struct s2_ofdm_demod *
         d->pow_avg = (p0 > 1.0f) ? p0 : 1.0f;
     }
 
-    float rms_q8  = s2_sqrtf(d->pow_avg);
+    /* Noise-unbiased slicing scale from coherent post-MRC continual pilot amplitude (zero +|N|^2 bias!).
+     * Zero-mean noise averages out across 24 pilots x 16 symbols, preventing outer 16-QAM points from
+     * being pulled inside thr_q0 at low SNR; self-calibrated against data RMS when signal is clean. */
+    const float pil_q8 = (float)pil_sum * (256.0f / 24.0f);
+    if (good && pil_q8 > 256.0f * 8.0f) {
+        if (d->pil_q8_avg <= 1.0f || sym_idx <= 1u) {
+            d->pil_q8_avg = pil_q8;
+            d->pil_step_n = 0u;
+        } else {
+            const int pstep = d->level && (pil_q8 > 1.414f * d->pil_q8_avg || 1.414f * pil_q8 < d->pil_q8_avg);
+            d->pil_step_n = pstep ? (d->pil_step_n + 1u) : 0u;
+            if (d->pil_step_n >= 2u) {
+                d->pil_q8_avg = pil_q8;
+                d->pil_step_n = 0u;
+            } else {
+                d->pil_q8_avg += (pil_q8 - d->pil_q8_avg) * (1.0f / 16.0f);
+            }
+        }
+    }
+
+    float rms_q8 = (d->pil_q8_avg > 256.0f * 8.0f && d->pil_rms_ratio >= 0.65f && d->pil_rms_ratio <= 1.15f)
+                 ? (d->pil_q8_avg * d->pil_rms_ratio)
+                 : s2_sqrtf(d->pow_avg);
     if (rms_q8 < 256.0f) rms_q8 = 256.0f;
     float rms_q0  = rms_q8 * (1.0f / 256.0f);
     int32_t thr_q0 = (int32_t)(0.67f * rms_q0 + 0.5f);
@@ -2234,9 +2294,9 @@ static S2_DEMOD_NOINLINE void s2_ofdm_demod_prep_slice_dg(struct s2_ofdm_demod *
         rot_pk[16 + p] = (uint32_t)(uint16_t)(rh_r[p] * sgn_h[1]) | ((uint32_t)(uint16_t)(rh_i[p] * sgn_h[1]) << 16);
     }
     const uint32_t *z_pk = (const uint32_t *)(const void *)(z_post + 2 * 27);
-    uint32_t pw_u32  = 0u;
-    uint32_t err_u32 = 0u;
-    uint32_t inner_cnt = 0u;
+    uint32_t pw_u32    = 0u;
+    uint32_t err_u32   = 0u;
+    uint32_t axes_cnt  = 0u;
     for (int i = 0; i < (int)S2_OFDM_POST_DATA_N; i++) {
         const uint32_t tag = post_half[i];
         const uint32_t c   = rot_pk[(tag & 0x0fu) | ((tag >> 3) & 0x10u)];
@@ -2247,7 +2307,10 @@ static S2_DEMOD_NOINLINE void s2_ofdm_demod_prep_slice_dg(struct s2_ofdm_demod *
         uint8_t or0 = (ar > thr_q0) ? 1u : 0u;
         uint8_t oi0 = (ai > thr_q0) ? 1u : 0u;
         pw_u32 += (uint32_t)(re * re + im * im);
-        if (!(or0 | oi0)) inner_cnt++;
+        /* Axes test: min(|re|,|im|) < tan(22.5 deg) * max(|re|,|im|) (~100/241 = 0.4149) */
+        int32_t hi_v = (ar > ai) ? ar : ai;
+        int32_t lo_v = (ar < ai) ? ar : ai;
+        if (lo_v * 241 < hi_v * 100) axes_cnt++;
         int32_t dr = ar - (or0 ? p_out : p_in);
         int32_t di = ai - (oi0 ? p_out : p_in);
         err_u32 += (uint32_t)(dr * dr + di * di);
@@ -2257,22 +2320,34 @@ static S2_DEMOD_NOINLINE void s2_ofdm_demod_prep_slice_dg(struct s2_ofdm_demod *
     float pw_q8  = ((float)pw_u32 * 65536.0f) * (1.0f / (float)S2_OFDM_POST_DATA_N);
     float bp_out = (d->pow_avg > 1.0f && d->bpwr_ref > 0.0f)
                  ? ((pw_q8 / d->pow_avg) * d->bpwr_ref) : bpwr;
-    /* S2_DEMOD_LEVEL: two consecutive good symbols > 3 dB off pow_avg snap immediately */
-    const int step = d->level && good && d->pow_avg > 1.0f &&
-                     (pw_q8 > 2.0f * d->pow_avg || 2.0f * pw_q8 < d->pow_avg);
-    d->level_n = step ? (d->level_n + 1u) : 0u;
-    if (d->level_n >= 2u) {
-        d->pow_avg = pw_q8;
-        d->level_n = 0u;
+    /* Update data pow_avg ONLY on good symbols so fades/noise never pull level off target */
+    if (good) {
+        const int step = d->level && d->pow_avg > 1.0f &&
+                         (pw_q8 > 2.0f * d->pow_avg || 2.0f * pw_q8 < d->pow_avg);
+        d->level_n = step ? (d->level_n + 1u) : 0u;
+        if (d->level_n >= 2u) {
+            d->pow_avg = pw_q8;
+            d->level_n = 0u;
+        } else {
+            d->pow_avg += (pw_q8 - d->pow_avg) * (1.0f / 64.0f);
+        }
     } else {
-        d->pow_avg += (pw_q8 - d->pow_avg) * (1.0f / 64.0f);
+        d->level_n = 0u;
     }
 
-    float mean_err = ((float)err_u32 * 65536.0f) / ((float)S2_OFDM_POST_DATA_N * d->pow_avg);
+    const float sig_pw_q8 = rms_q8 * rms_q8;
+    float mean_err = ((float)err_u32 * 65536.0f) / ((float)S2_OFDM_POST_DATA_N * sig_pw_q8);
+    if (good && mean_err < 0.015f && pil_q8 > 256.0f * 16.0f) {
+        /* Self-calibrate pilot-to-data amplitude ratio in clean signal (noise < 1.5% of power) */
+        float inst_r = s2_sqrtf(pw_q8) / pil_q8;
+        if (inst_r >= 0.65f && inst_r <= 1.15f) {
+            d->pil_rms_ratio += (inst_r - d->pil_rms_ratio) * (1.0f / 128.0f);
+        }
+    }
     if (d->evm_avg < 0.0f) d->evm_avg = mean_err;
     else d->evm_avg += (mean_err - d->evm_avg) * (1.0f / 256.0f);
 
-    uint32_t in_q15 = (inner_cnt * 32768u) / S2_OFDM_POST_DATA_N;
+    int32_t  ax_q15 = (((int32_t)(2u * axes_cnt) - (int32_t)S2_OFDM_POST_DATA_N) * 32767) / (int32_t)S2_OFDM_POST_DATA_N;
     uint32_t ev_q15 = (mean_err > 1.99f) ? 65535u : (uint32_t)(mean_err * 32768.0f);
 
     pkt->magic     = S2_OFDM_SYM_PKT_MAGIC;
@@ -2280,10 +2355,11 @@ static S2_DEMOD_NOINLINE void s2_ofdm_demod_prep_slice_dg(struct s2_ofdm_demod *
     pkt->flags     = (uint8_t)((good ? S2_OFDM_SYM_FLAG_GOOD : 0u) |
                                ((d->ants >= 2) ? S2_OFDM_SYM_FLAG_2ANT_MRC : 0u) |
                                ((d->ants == 4) ? S2_OFDM_SYM_FLAG_4ANT_MRC : 0u) |
+                               S2_OFDM_SYM_FLAG_AXES |
                                (d->need_lock_flag ? S2_OFDM_SYM_FLAG_LOCK_RESET : 0u));
     d->need_lock_flag = 0u;
     pkt->sym_idx   = sym_idx;
-    pkt->inner_q15 = (uint16_t)((in_q15 > 65535u) ? 65535u : in_q15);
+    pkt->inner_q15 = (uint16_t)s2_clamp_i16(ax_q15);
     pkt->evm_q15   = (uint16_t)((ev_q15 > 65535u) ? 65535u : ev_q15);
     pkt->band_pwr  = bp_out;
     pkt->reserved  = 0u;

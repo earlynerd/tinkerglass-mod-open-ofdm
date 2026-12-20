@@ -31,6 +31,7 @@ struct Options {
     uint8_t            status = 0x99;
     double             out_rate_hz = 40000000.0;
     double             amplitude = 2000.0; /* RMS output scale in int16 LSB */
+    bool               real_sequences = false; /* true: HDZero 0x2b1u comb LFSR + SEQ_SYNC/SEQ_FILL headers */
 };
 
 class Transmitter {
@@ -371,15 +372,33 @@ private:
         const int is_picture = (sym_in_frm_ >= m->picture_from);
 
         /* 1. Data cells */
-        if (is_special) {
-            /* Special/header symbols: BPSK on axes (axes ~ +1, inner = 0 -> sk_picture() == 0) */
+        if (is_special || (opt_.real_sequences && (sym_in_frm_ == 0 || sym_in_frm_ == 1))) {
+            static const uint32_t kSeqNeg[2][28] = {
+                { 0x7faf0a14u, 0x9363d294u, 0x2b073e69u, 0x1162841du, 0x1b3372a0u, 0x11260c0du, 0xd3b373a3u,
+                  0xeddae0c0u, 0x69d7cbd7u, 0x1b77dab4u, 0x076ac187u, 0x64c8d0a0u, 0x84090303u, 0xdd1beec9u,
+                  0x956b870eu, 0x54ec9c69u, 0x844d8b03u, 0x975fefdau, 0x79976bc3u, 0xee98241du, 0x72e0b177u,
+                  0xf9f2e59au, 0x163861d7u, 0x7debe689u, 0x59e78f1eu, 0xe8906087u, 0x0d0a1377u, 0x0055ea84u },
+                { 0x18102264u, 0xf9fbdd99u, 0x8d20e978u, 0x040a9d12u, 0x872effc7u, 0xa54ab7c7u, 0x78d3bfd7u,
+                  0x91bb562cu, 0x0cb9db1cu, 0xf37edf16u, 0x44a95838u, 0xeb7efd72u, 0xbd5285a1u, 0x1a7c140au,
+                  0xb95818b3u, 0xe160ebddu, 0x1c12af74u, 0x99b3441au, 0x9db9f958u, 0x951a9f16u, 0x7ec7264eu,
+                  0xd1a3c72eu, 0x95b9db3cu, 0x6ce1428fu, 0xf3e7cf36u, 0xd5a95a3cu, 0x128624ebu, 0x00abf548u }
+            };
+            const int seq_id = (sym_in_frm_ == 3) ? 1 : 0;
+            /* Special/header symbols: BPSK on axes (or deterministic SEQ_SYNC / SEQ_FILL on real axis) */
             for (int i = 0; i < n_cell_[ph]; i++) {
                 const int j = cell_j_[ph][i];
                 const int f = (j + OFDM_N / 2) & (OFDM_N - 1);
-                const uint32_t r = xorshift();
-                const float s = (r & 1u) ? 1.0f : -1.0f;
-                if (r & 2u) { xr[f] = s; xi[f] = 0.0f; }
-                else        { xr[f] = 0.0f; xi[f] = s; }
+                if (opt_.real_sequences) {
+                    const int idx = (j - BIN_OFF) + 444;
+                    const float s = ((kSeqNeg[seq_id][idx >> 5] >> (idx & 31)) & 1u) ? -1.0f : 1.0f;
+                    xr[f] = s;
+                    xi[f] = 0.0f;
+                } else {
+                    const uint32_t r = xorshift();
+                    const float s = (r & 1u) ? 1.0f : -1.0f;
+                    if (r & 2u) { xr[f] = s; xi[f] = 0.0f; }
+                    else        { xr[f] = 0.0f; xi[f] = s; }
+                }
             }
         } else {
             /* Picture (or 3-symbol frame-start filler) 16-QAM cells */
@@ -401,12 +420,16 @@ private:
 
         /* 2. Scattered comb pilots for phase `ph` (boosted BPSK -> phase detection & channel EQ);
          * skip the DC hole k in [-8..+3] (notably k = -4) so the hole stays clean. */
+        static const uint32_t kCombNeg[4] = { 0x8f7655e0u, 0x7217494du, 0xbdc95d85u, 0x0000cb9cu };
         for (int n = ph; n < 112; n += 4) {
             const int j = comb_[n];
             const int k = j - BIN_OFF;
             if (k >= -8 && k <= 3) continue;
             const int f = (j + OFDM_N / 2) & (OFDM_N - 1);
-            xr[f] = 1.33f;
+            const float sg = opt_.real_sequences
+                           ? (((kCombNeg[n >> 5] >> (n & 31)) & 1u) ? -1.0f : 1.0f)
+                           : 1.0f;
+            xr[f] = 1.33f * sg;
             xi[f] = 0.0f;
         }
 
