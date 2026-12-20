@@ -603,10 +603,11 @@ int s2_radio_start(int two_ant, int auto_fe) {
     if (g_s2.fd < 0 || g_s2.streaming) return -1;
     const uint32_t ant_mask = s2_ant_mask_from_mode(two_ant);
     const int n_ants = s2_ant_count_from_mode(two_ant);
+    const uint32_t def_ref = 3u; /* CP async: 16 syms (0.625 ms) target; cp_busy guard prevents 4-ant overload */
     const uint32_t track = (g_s2_opts.track >= 0)
                          ? ((uint32_t)g_s2_opts.track & S2_DEMOD_TRACK_MASK)
-                         : ((n_ants >= 2) ? (S2_DEMOD_TRACK_XSIGN | S2_DEMOD_TRACK_RECOVER)
-                                          : (2u | S2_DEMOD_TRACK_RECOVER));
+                         : ((n_ants >= 2) ? (def_ref | S2_DEMOD_TRACK_XSIGN | S2_DEMOD_TRACK_RECOVER)
+                                          : (def_ref | S2_DEMOD_TRACK_RECOVER));
     const int dc_hole = (radio_s2_lo_khz() < 250) ? 1 : 0;
     const int do_hold = (g_s2_opts.gain_hold_db != S2_GAIN_HOLD_OFF) ? 1 : 0;
     uint32_t a0 = ant_mask
@@ -1034,7 +1035,18 @@ int s2_radio_demod_batch(const s2_demod_batch_cfg_t *cfg) {
             fail = 1;
             break;
         }
+        const uint32_t b_ref   = 3u;
+        const char *env_tr = getenv("OFDM_TRACK");
+        const char *env_sl = getenv("OFDM_SLIP");
+        const uint32_t b_track = env_tr ? ((uint32_t)atoi(env_tr) & S2_DEMOD_TRACK_MASK)
+                               : ((g_s2_opts.track >= 0)
+                               ? ((uint32_t)g_s2_opts.track & S2_DEMOD_TRACK_MASK)
+                               : (cfg->live_fe ? (b_ref | S2_DEMOD_TRACK_XSIGN | S2_DEMOD_TRACK_RECOVER) : 0u));
+        const int b_slip = env_sl ? atoi(env_sl) : (cfg->live_fe ? 3 : 0);
         uint32_t a0 = (uint32_t)ants | S2_FFT_FLAG_SHL3
+                    | (b_track << S2_DEMOD_TRACK_SHIFT)
+                    | ((b_slip & 1)    ? S2_DEMOD_SLIP  : 0u)
+                    | ((b_slip & 2)    ? S2_DEMOD_LEVEL : 0u)
                     | (need_init       ? (1u << 12) : 0u)
                     | (need_relock     ? (1u << 13) : 0u)
                     | (cfg->wrap_test  ? (1u << 14) : 0u)

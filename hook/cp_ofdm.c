@@ -727,7 +727,8 @@ static void cp_mrc_poll_ingest(void *ctx)
     }
     if (flags & S2_CP_MRC_REQ_INGEST) {
         uint32_t t0 = cm7_cycles();
-        uint32_t b  = g_mrc_ctrl.req_bank & 1u;
+        uint32_t b  = g_mrc_ctrl.req_bank;
+        if (b >= S2_DEM_GPRE_SLOTS) b = 0u;
         uint32_t ns = g_mrc_ctrl.req_n_syms;
         if (ns > 4u) ns = 4u;
         uint32_t gpre_addr  = S2_DEM_SRAM_GPRE(b);
@@ -803,12 +804,14 @@ static void cp_mrc_service(void)
 
         if (!g_mrc_abort_build) {
             cm7_dcache_clean_range(w_addr, w_bytes);
+            cp_mrc_poll_ingest((void *)0);
             uint32_t cyc = cm7_cycles() - t0;
             uint32_t new_gen = g_mrc_ctrl.w_gen + 1u;
 
-            if (!rebake) {
+            if (!rebake && (new_gen <= 2u || (new_gen & 3u) == 1u)) {
                 s2_cp_mrc_write_csi_snap(&g_csi_snap, &g_mrc_eng, new_gen, sym_idx,
                                          freq_khz, nco_hz, clip_mask, gain_db, noise, rms);
+                cp_mrc_poll_ingest((void *)0);
             }
 
             g_mrc_ctrl.w_slot         = next_slot;

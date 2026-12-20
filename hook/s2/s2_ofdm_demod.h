@@ -261,6 +261,8 @@ struct s2_ofdm_demod {
     uint32_t clip_mask;                 /* 4-bit clipping-excluded antenna mask (from AP auto_fe) */
     uint32_t inv_pp_mask;               /* active_mask for which inv_pp[] is currently cached */
     uint32_t timing_jump_req;           /* 1 when |delta| > S2_DEMOD_MOVE_MAX -> AP triggers CP re-anchor */
+    uint32_t fast_reseed_req;           /* 1 after brief-fade pref re-seed or AGC step -> immediate CP rebuild */
+    uint32_t need_rec_build;            /* 1 after >=4 bad syms -> trigger rebuild on 2 consecutive good syms */
 
     /* Per-antenna continual pilot phase reference (24 bins) & DC-hole noise variance (up to 4 ants!) */
     float    pref_re[S2_DEMOD_MAX_ANTS][24];
@@ -715,9 +717,24 @@ static S2_DEMOD_NOINLINE void s2_ofdm_demod_pre_mrc(struct s2_ofdm_demod *d,
     float g  = g0 + g1;
     int good = (coh >= 0.5f) ? 1 : 0;
 
-    int was_good = (d->bad_streak == 0u) ? 1 : 0;
-    d->bad_streak = good ? 0u : (d->bad_streak + 1u);
-    if (d->bad_streak == 24u) { d->have_ref = 0; d->lost_ref = 1u; }
+    uint32_t prev_bad = d->bad_streak;
+    int was_good = (prev_bad == 0u) ? 1 : 0;
+    d->bad_streak = good ? 0u : (prev_bad + 1u);
+    /* Re-seed pref in-place after brief 0.31 ms null (8 bad syms, without dropping frame!);
+     * require 2 consecutive good symbols after a fade to trigger recovery CP rebuild (immune to
+     * single-symbol noise false positives!), and only flag lost_ref after 3.75 ms (96 bad syms). */
+    if (good && was_good && d->need_rec_build) {
+        d->need_rec_build = 0u;
+        if (d->weights_valid) d->fast_reseed_req = 1u;
+    } else if (d->bad_streak == 4u && d->weights_valid) {
+        d->need_rec_build = 1u;
+    } else if (d->bad_streak == 8u) {
+        d->have_ref = 0;
+        if (d->weights_valid) d->fast_reseed_req = 1u;
+    } else if (d->bad_streak > 8u && ((d->bad_streak & 31u) == 8u)) {
+        d->have_ref = 0;
+    }
+    if (d->bad_streak == 96u) { d->lost_ref = 1u; }
     if (good) {
         float delta = g * (1024.0f / 6.283185307f);
         d->timing_err_samps = delta;
@@ -1187,11 +1204,6 @@ static S2_DEMOD_NOINLINE void s2_ofdm_demod_build_mrc_step(struct s2_ofdm_demod 
         }
         if (step == 20) {
             d->last_w_ratio = (d->last_w_sc > 0.0f) ? (sc / d->last_w_sc) : 1.0f;
-            if (d->level) {
-                const float wm = sc * ((d->w_cnt_mag > 0u) ? (d->w_sum_mag / (float)d->w_cnt_mag) : 1.0f);
-                d->last_w_ratio = (d->w_mean_last > 0.0f) ? (wm / d->w_mean_last) : 1.0f;
-                d->w_mean_last = wm;
-            }
             d->last_w_sc = sc;
             d->g_baked   = d->w_g_cur;
             d->weights_valid = 1u;
@@ -1760,9 +1772,24 @@ static S2_DEMOD_NOINLINE void s2_ofdm_demod_pre_mrc_gathered_n(struct s2_ofdm_de
         g = g0_s + ska * (1.0f / 1744064.0f);
     }
 
-    int was_good = (d->bad_streak == 0u) ? 1 : 0;
-    d->bad_streak = good ? 0u : (d->bad_streak + 1u);
-    if (d->bad_streak == 24u) { d->have_ref = 0; d->lost_ref = 1u; }
+    uint32_t prev_bad = d->bad_streak;
+    int was_good = (prev_bad == 0u) ? 1 : 0;
+    d->bad_streak = good ? 0u : (prev_bad + 1u);
+    /* Re-seed pref in-place after brief 0.31 ms null (8 bad syms, without dropping frame!);
+     * require 2 consecutive good symbols after a fade to trigger recovery CP rebuild (immune to
+     * single-symbol noise false positives!), and only flag lost_ref after 3.75 ms (96 bad syms). */
+    if (good && was_good && d->need_rec_build) {
+        d->need_rec_build = 0u;
+        if (d->weights_valid) d->fast_reseed_req = 1u;
+    } else if (d->bad_streak == 4u && d->weights_valid) {
+        d->need_rec_build = 1u;
+    } else if (d->bad_streak == 8u) {
+        d->have_ref = 0;
+        if (d->weights_valid) d->fast_reseed_req = 1u;
+    } else if (d->bad_streak > 8u && ((d->bad_streak & 31u) == 8u)) {
+        d->have_ref = 0;
+    }
+    if (d->bad_streak == 96u) { d->lost_ref = 1u; }
     if (good) {
         float delta = g * (1024.0f / 6.283185307f);
         d->timing_err_samps = delta;
@@ -1796,15 +1823,28 @@ static S2_DEMOD_NOINLINE void s2_ofdm_demod_pre_mrc_gathered_n(struct s2_ofdm_de
         d->last_c = c;
     }
 
-    if (good && ((d->sym_in & 15u) == 0u || d->sym_in < 8u)) {
-        float alpha = (d->sym_in < 8u) ? (1.0f / 32.0f) : (1.0f / 4.0f);
+    if (good && ((d->sym_in & 3u) == 0u || d->sym_in < 8u)) {
+        static const uint8_t k_pstep[23] = { 3, 2, 4, 1, 2, 0, 6, 1, 1, 2, 2, 7, 4, 6, 1, 6, 1, 4, 0, 1, 5, 2, 2 };
+        const float alpha = (d->sym_in < 8u) ? (1.0f / 8.0f) : (1.0f / 4.0f);
+        const float dg = wph - g;
+        float u4c, u4s, rc[8], rs[8];
+        s2_sincosf_fast(4.0f * dg, &u4s, &u4c);
+        const float u8c = u4c * u4c - u4s * u4s, u8s = 2.0f * u4c * u4s;
+        rc[0] = u8c * u8c - u8s * u8s;  rs[0] = 2.0f * u8c * u8s;
+        rc[1] = rc[0] * rc[0] - rs[0] * rs[0];  rs[1] = 2.0f * rc[0] * rs[0];
+        rc[2] = rc[1] * u8c - rs[1] * u8s;  rs[2] = rc[1] * u8s + rs[1] * u8c;
+        rc[3] = rc[2] * u4c - rs[2] * u4s;  rs[3] = rc[2] * u4s + rs[2] * u4c;
+        rc[4] = rc[1] * rc[0] - rs[1] * rs[0];  rs[4] = rc[1] * rs[0] + rs[1] * rc[0];
+        rc[5] = rc[4] * u4c - rs[4] * u4s;  rs[5] = rc[4] * u4s + rs[4] * u4c;
+        rc[6] = rc[0] * u8c - rs[0] * u8s;  rs[6] = rc[0] * u8s + rs[0] * u8c;
+        const float c64 = rc[1] * rc[1] - rs[1] * rs[1], s64 = 2.0f * rc[1] * rs[1];
+        rc[7] = c64 * rc[4] - s64 * rs[4];  rs[7] = c64 * rs[4] + s64 * rc[4];
+        float cs, sn;
+        s2_sincosf_fast(wph * (-443.0f) - c - g * (-444.0f), &sn, &cs);
 #if defined(__clang__)
 #pragma clang loop unroll(disable)
 #endif
         for (int i = 0; i < 24; i++) {
-            int k = k_s2_ofdm_pilots[i];
-            float sn, cs;
-            s2_sincosf_fast(wph * (float)(k + 1) - c - g * (float)k, &sn, &cs);
             float pp = 0.0f;
             for (int a = 0; a < na; a++) {
                 const int16_t *ga = g_ptrs[a];
@@ -1817,6 +1857,12 @@ static S2_DEMOD_NOINLINE void s2_ofdm_demod_pre_mrc_gathered_n(struct s2_ofdm_de
                 if (act_mask & (1u << (uint32_t)a)) pp += pr * pr + pi * pi;
             }
             d->inv_pp[i] = 1.0f / (pp + 1e-30f);
+            if (i < 23) {
+                const int t = k_pstep[i];
+                const float nc = cs * rc[t] - sn * rs[t];
+                sn = cs * rs[t] + sn * rc[t];
+                cs = nc;
+            }
         }
         d->inv_pp_mask = act_mask;
     }
@@ -1955,7 +2001,10 @@ static S2_DEMOD_NOINLINE void s2_ofdm_demod_pre_mrc_gathered_n(struct s2_ofdm_de
     }
 
     int g_moved  = (good && was_good && s2_fabsf(g - (d->g_baked + d->g_frame)) > 0.0040f) ? 1 : 0;
-    int need_upd = (!d->weights_valid) || (d->sym_in == 4u) || ((d->sym_in & (every - 1u)) == 0u) || g_moved;
+    const uint32_t sched_every = (d->bad_streak >= 16u && every < 128u) ? 128u : every;
+    int need_upd = (!d->weights_valid) || (d->sym_in == 4u) || ((d->sym_in & (sched_every - 1u)) == 0u) ||
+                   g_moved || (d->fast_reseed_req != 0u);
+    d->fast_reseed_req = 0u;
     uint32_t cur_idx = d->sym_in;
     d->sym_in = cur_idx + 1u;
 
