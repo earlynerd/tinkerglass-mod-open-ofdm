@@ -118,12 +118,23 @@ void hud_params(const hud_in_t *in, const ofdm_settings_t *set, hud_shown_t *sho
     out->is_4_3 = 0;
     out->batt_pct = in->batt_pct;
     out->batt_charging = in->batt_charging ? 1 : 0;
+    unsigned active_hw = in->ants & 0x0fu;
+    unsigned used_hw   = active_hw;
+    if (in->have_ant_telem) {
+        unsigned unclipped = active_hw & ~(in->clip_mask & 0x0fu);
+        if (unclipped) used_hw = unclipped;
+    }
     for (int a = 0; a < 4; a++) {
-        if ((in->ants >> a) & 1u) out->used |= 1u << ROW[a];
+        if ((used_hw >> a) & 1u) out->used |= 1u << ROW[a];
+    }
+    unsigned active_rows = 0u;
+    for (int a = 0; a < 4; a++) {
+        if ((active_hw >> a) & 1u) active_rows |= 1u << ROW[a];
     }
     out->shown = set->diversity
         ? ((1u << G3H_A2) | (1u << G3H_A3) | (1u << G3H_R0) | (1u << G3H_R1))
-        : (out->used ? out->used : (1u << G3H_A2));
+        : (active_rows ? active_rows : (1u << G3H_A2));
+    out->shown |= out->used;
     snprintf(out->channel, sizeof out->channel, "%.2s", in->channel[0] ? in->channel : "--");
     snprintf(out->tag, sizeof out->tag, "%.4s", in->mode_tag[0] ? in->mode_tag : "OFDM");
     if (!in->locked) {
@@ -132,21 +143,50 @@ void hud_params(const hud_in_t *in, const ofdm_settings_t *set, hud_shown_t *sho
         return;
     }
     out->cvbs_ok = 1;
-    settle(&shown->db, in->signal_db, 1);
     settle(&shown->evm10, in->evm_db_x10, 10);
-    out->sig_db = shown->db;
-    const int bars = shown->evm10 < -165 ? 4 : shown->evm10 < -135 ? 3 : shown->evm10 < -105 ? 2 : 1;
+    const int base_bars = shown->evm10 < -165 ? 4 : shown->evm10 < -135 ? 3 : shown->evm10 < -105 ? 2 : 1;
     out->quality = shown->evm10 < -135 ? 3 : shown->evm10 < -105 ? 2 : 1;
+
+    if (in->have_ant_telem && active_hw) {
+        int best_db = -140;
+        for (int a = 0; a < 4; a++) {
+            if (!((used_hw >> a) & 1u)) continue;
+            if (shown->ant_db[a] == 0) shown->ant_db[a] = in->ant_db[a];
+            else settle(&shown->ant_db[a], in->ant_db[a], 2);
+            if (shown->ant_db[a] > best_db) best_db = shown->ant_db[a];
+        }
+        if (shown->db == 0) shown->db = best_db;
+        else settle(&shown->db, best_db, 1);
+        out->sig_db = shown->db;
+        for (int a = 0; a < 4; a++) {
+            if (!((active_hw >> a) & 1u)) { out->bars[ROW[a]] = 0; continue; }
+            if ((in->clip_mask >> a) & 1u) {
+                /* Clipping-excluded chain: dimmed row + 0 bars unless every active chain clipped */
+                out->bars[ROW[a]] = ((used_hw >> a) & 1u) ? 1 : 0;
+                continue;
+            }
+            const int drop_db = best_db - shown->ant_db[a];
+            int b = base_bars - (drop_db > 0 ? (drop_db + 3) / 6 : 0);
+            if (drop_db >= 24 || (in->ant_share[a] == 0u && drop_db >= 15)) b = 0;
+            else if (b < 1) b = 1;
+            if (b > 4) b = 4;
+            out->bars[ROW[a]] = b;
+        }
+        return;
+    }
+
+    settle(&shown->db, in->signal_db, 1);
+    out->sig_db = shown->db;
     uint32_t active_pwr = 0u;
     for (int a = 0; a < 4; a++) {
-        if ((in->ants >> a) & 1u) {
-            out->bars[ROW[a]] = bars;
+        if ((active_hw >> a) & 1u) {
+            out->bars[ROW[a]] = base_bars;
             if (in->ant_pwr[a] > active_pwr) active_pwr = in->ant_pwr[a];
         }
     }
     if (set->diversity && active_pwr > 0u) {
         for (int a = 0; a < 4; a++) {
-            if ((in->ants >> a) & 1u) continue;
+            if ((active_hw >> a) & 1u) continue;
             if (in->ant_pwr[a] == 0u) { out->bars[ROW[a]] = 0; continue; }
             float delta_db = 10.0f * log10f((float)in->ant_pwr[a] / (float)active_pwr);
             if (delta_db < -40.0f) delta_db = -40.0f;

@@ -356,6 +356,38 @@ static inline int s2_ant_count_from_mode(int ant_mode) {
     return ant_mode ? 2 : 1;
 }
 
+/* Read-only parser for factory Goggles 3 Band 4 per-antenna gain flatness trims from
+ * /cali/sdr/nvram/amt.bin (exact layout verified from stock L1C ITCM 0x7100e904 & SRAM 0x73035a36):
+ *   - 0x50-byte "SDRH" header, followed by AMT payload:
+ *     +0x7c..+0x7f: Band 4 step_mhz per antenna (20 MHz default)
+ *     +0x608 + ant*30: 15 pairs of int8 { lna_on_trim, lna_bypass_trim } indexed from 5725 MHz. */
+static int s2_load_factory_band4_trims(int freq_mhz, int8_t trim[4]) {
+    trim[0] = trim[1] = trim[2] = trim[3] = 0;
+    const char *amt_path = getenv("OFDM_AMT_BIN");
+    if (!amt_path || !amt_path[0]) amt_path = "/cali/sdr/nvram/amt.bin";
+    FILE *f = fopen(amt_path, "rb");
+    if (!f) return 0;
+    uint8_t buf[0x50 + 0x608 + 4 * 30];
+    size_t got = fread(buf, 1, sizeof buf, f);
+    fclose(f);
+    if (got < sizeof buf || memcmp(buf, "SDRH", 4) != 0) return 0;
+    const uint8_t *p = buf + 0x50;
+    int df = freq_mhz - 5725;
+    if (df < 0) df = 0;
+    for (int a = 0; a < 4; a++) {
+        uint8_t step = p[0x5c + 4 * 8 + a];
+        if (step == 0u) step = 20u;
+        int idx = (step == 10u) ? (df / 10) : ((df / (int)step) * ((int)step / 10) + 1);
+        if (idx < 0)  idx = 0;
+        if (idx > 14) idx = 14;
+        int8_t t = (int8_t)p[0x608 + a * 30 + idx * 2 + 0];
+        if (t < -12) t = -12;
+        if (t >  12) t =  12;
+        trim[a] = t;
+    }
+    return 1;
+}
+
 int s2_radio_tune(int freq_mhz, int band_narrow, int two_ant, int gain_db, int use_nco, int do_iqmc) {
     if (g_s2.fd < 0 || g_s2.streaming) return -1;
     struct s2_usb_rsp rsp;
@@ -372,10 +404,37 @@ int s2_radio_tune(int freq_mhz, int band_narrow, int two_ant, int gain_db, int u
             (void)s2_rpc(g_s2.fd, S2_USB_OP_AMT_LITE, S2_AMT_LITE_STOP, 0u, 0u, 0u, &rsp, NULL, 0u);
         }
         if (rsp.v3 == 0xffffffffu) {
-            if (s2_rpc(g_s2.fd, S2_USB_OP_AMT_LITE, S2_AMT_LITE_SET_CALIBRATION, 0u, 16u, 0u, &rsp, NULL, 0u) != 0 ||
-                rsp.status != 0u) {
-                fprintf(stderr, "s2_radio: AMT Lite SET_CALIBRATION failed st=0x%08x\n", rsp.status);
-                return -1;
+            int rc_ok = 0;
+            if (!getenv("OFDM_NO_RC_CAL") || atoi(getenv("OFDM_NO_RC_CAL")) == 0) {
+                if (s2_rpc(g_s2.fd, S2_USB_OP_AMT_LITE, S2_AMT_LITE_MEASURE_RC, 2u, 0u, 0u, &rsp, NULL, 0u) == 0 &&
+                    rsp.status == 0u) {
+                    fprintf(stderr, "s2_radio: AMT Lite live RC cal ok (mask=0x%x rc0=%u rc1=%u)\n",
+                            rsp.v1, rsp.v2 & 0xffu, (rsp.v2 >> 8) & 0xffu);
+                    rc_ok = 1;
+                } else {
+                    fprintf(stderr, "s2_radio: AMT Lite MEASURE_RC(both) failed (st=0x%08x), falling back to rc=16\n",
+                            rsp.status);
+                }
+            }
+            if (!rc_ok) {
+                if (s2_rpc(g_s2.fd, S2_USB_OP_AMT_LITE, S2_AMT_LITE_SET_CALIBRATION, 0u, 16u, 0u, &rsp, NULL, 0u) != 0 ||
+                    rsp.status != 0u) {
+                    fprintf(stderr, "s2_radio: AMT Lite SET_CALIBRATION failed st=0x%08x\n", rsp.status);
+                    return -1;
+                }
+            }
+        }
+        int8_t trims[4] = { 0, 0, 0, 0 };
+        if ((!getenv("OFDM_NO_AMT_TRIM") || atoi(getenv("OFDM_NO_AMT_TRIM")) == 0) &&
+            s2_load_factory_band4_trims(freq_mhz, trims)) {
+            uint32_t packed = ((uint32_t)(uint8_t)trims[0] << 0)
+                            | ((uint32_t)(uint8_t)trims[1] << 8)
+                            | ((uint32_t)(uint8_t)trims[2] << 16)
+                            | ((uint32_t)(uint8_t)trims[3] << 24);
+            if (s2_rpc(g_s2.fd, S2_USB_OP_AMT_LITE, S2_AMT_LITE_SET_RX_TRIM, packed, 0u, 0u, &rsp, NULL, 0u) == 0 &&
+                rsp.status == 0u) {
+                fprintf(stderr, "s2_radio: AMT Lite factory Band 4 trims @ %d MHz: [%+d, %+d, %+d, %+d] steps\n",
+                        freq_mhz, (int)trims[0], (int)trims[1], (int)trims[2], (int)trims[3]);
             }
         }
         const uint32_t lo_off_khz = (uint32_t)radio_s2_lo_khz();
@@ -390,12 +449,29 @@ int s2_radio_tune(int freq_mhz, int band_narrow, int two_ant, int gain_db, int u
             fprintf(stderr, "s2_radio: AMT Lite START failed st=0x%08x\n", rsp.status);
             return -1;
         }
+        const uint32_t tuned_lo_khz   = rsp.v1;
+        uint32_t       tuned_nco_step = rsp.v2;
         if (!use_nco) {
-            (void)s2_rpc(g_s2.fd, S2_USB_OP_AMT_LITE, S2_AMT_LITE_SET_NCO, 0u, 0u, 0u, &rsp, NULL, 0u);
+            if (s2_rpc(g_s2.fd, S2_USB_OP_AMT_LITE, S2_AMT_LITE_SET_NCO, 0u, 0u, 0u, &rsp, NULL, 0u) == 0 &&
+                rsp.status == 0u) {
+                tuned_nco_step = rsp.v2;
+            }
         }
         usleep(5000);
+        if (!getenv("OFDM_NO_DCOC") || atoi(getenv("OFDM_NO_DCOC")) == 0) {
+            struct s2_usb_rsp drsp;
+            if (s2_rpc(g_s2.fd, S2_USB_OP_AMT_LITE, S2_AMT_LITE_CAL_DCOC, ant_mask, 0u, 0u, &drsp, NULL, 0u) == 0 &&
+                drsp.status == 0u) {
+                fprintf(stderr, "s2_radio: AMT Lite analog DCOC (valid=0x%x) before=[%u,%u,%u,%u] after=[%u,%u,%u,%u]\n",
+                        drsp.v1,
+                        (drsp.v2 >> 0) & 0xffu, (drsp.v2 >> 8) & 0xffu,
+                        (drsp.v2 >> 16) & 0xffu, (drsp.v2 >> 24) & 0xffu,
+                        (drsp.v3 >> 0) & 0xffu, (drsp.v3 >> 8) & 0xffu,
+                        (drsp.v3 >> 16) & 0xffu, (drsp.v3 >> 24) & 0xffu);
+            }
+        }
         fprintf(stderr, "s2_radio: AMT Lite tuned %d MHz (lo=%u kHz, nco_step=0x%08x, 27.0 MS/s, %d-ant mask=0x%x, gain=%d dB, nco=%d)\n",
-                freq_mhz, rsp.v1, rsp.v2, n_ants, ant_mask, gain_db, use_nco);
+                freq_mhz, tuned_lo_khz, tuned_nco_step, n_ants, ant_mask, gain_db, use_nco);
         return 0;
     }
 

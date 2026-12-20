@@ -263,8 +263,29 @@ static uint32_t                g_ap_csi_freq_khz;
 static int32_t                 g_ap_csi_nco_hz;
 static int32_t                 g_ap_csi_gain_db[4];
 static uint32_t                g_ap_csi_rms[4];
+static uint32_t                g_ap_csi_ant_mask;
 static uint32_t                g_ap_share_q8;
 static uint32_t                g_ap_t_inv, g_ap_t_pre, g_ap_t_slc, g_ap_t_cpw;
+
+static inline uint32_t s2_demod_pack_pkt_telem(uint32_t sym_idx, uint32_t ants)
+{
+    uint32_t mask = g_ap_csi_ant_mask;
+    if (mask == 0u) return 0u;
+    uint32_t a = sym_idx & 3u;
+    uint32_t active = (mask >> a) & 1u;
+    uint32_t la = 4u;
+    if (ants == 4u) {
+        la = a;
+    } else if (ants == 2u) {
+        if (a == 2u) la = 0u;
+        else if (a == 3u) la = 1u;
+    } else if (active) {
+        la = 0u;
+    }
+    uint32_t clipped  = (la < ants) ? ((g_ofdm_dem.clip_mask >> la) & 1u) : 0u;
+    uint32_t share_q8 = (la < ants) ? ((ants == 1u) ? 255u : ((g_ap_share_q8 >> (la << 3)) & 0xffu)) : 0u;
+    return s2_ofdm_pkt_pack_ant_telem(a, active, clipped, share_q8, g_ap_csi_gain_db[a], g_ap_csi_rms[a]);
+}
 
 #define DEM_SLIP_G(d)          ((float)(d) * 0.006135923151542565f)
 static int32_t g_dem_acc, g_dem_bake_acc, g_dem_wd_acc;
@@ -952,6 +973,7 @@ static int s2_demod_ap_process_bank(uint32_t b, uint32_t ants, int allow_sync_wa
             s2_ofdm_demod_prep_slice_dg(&g_ofdm_dem, zp, g_dem_post_half,
                                         c_out[f], dg, good_out[f], ph_out[f], bp_out[f],
                                         idx_out[f] + g_dem_idx_off, pkt, rp);
+            pkt->reserved = s2_demod_pack_pkt_telem(pkt->sym_idx, ants);
         }
         if (g_dem_skip_note) {
             ((struct s2_ofdm_sym_pkt *)(uintptr_t)bm->pkt_axi[0])->flags |= g_dem_skip_note;
@@ -966,11 +988,12 @@ static int s2_demod_ap_process_bank(uint32_t b, uint32_t ants, int allow_sync_wa
             pkt->magic     = S2_OFDM_SYM_PKT_MAGIC;
             pkt->sym_idx   = idx_out[f] + g_dem_idx_off;
             pkt->ph        = ph_out[f];
-            pkt->flags     = 0u;
+            pkt->flags     = (ants == 4u) ? S2_OFDM_SYM_FLAG_4ANT_MRC : ((ants == 2u) ? S2_OFDM_SYM_FLAG_2ANT_MRC : 0u);
             pkt->inner_q15 = 0;
             pkt->evm_q15   = 0;
             pkt->band_pwr  = bp_out[f];
             pkt->dl_iq[0]  = 0u; pkt->dl_iq[1] = 0u; pkt->dl_iq[2] = 0u;
+            pkt->reserved  = s2_demod_pack_pkt_telem(pkt->sym_idx, ants);
         }
         cm7_dsb();
     }
@@ -1158,6 +1181,7 @@ static int s2_demod_finish_bootstrap_bank(volatile struct s2_dsp_rpc_mbox *mb, u
         s2_ofdm_demod_prep_slice(&g_ofdm_dem, zp, g_dem_post_half,
                                  c_in[f], good_in[f], ph_in[f], bp_in[f],
                                  idx_in[f] + g_dem_idx_off, pkt, rp);
+        pkt->reserved = s2_demod_pack_pkt_telem(pkt->sym_idx, ants);
     }
     if (g_dem_skip_note) {
         ((struct s2_ofdm_sym_pkt *)(uintptr_t)bm->pkt_axi[0])->flags |= g_dem_skip_note;
@@ -1345,9 +1369,26 @@ static void amt_lite_mbox_call(const struct s2_usb_cmd *cmd, struct s2_usb_rsp *
     cm7_dmb();
     rsp->status = mb->rsp_status;
     rsp->v0 = mb->state;
-    rsp->v1 = mb->tune.lo_khz;
-    rsp->v2 = mb->tune.nco_step;
-    rsp->v3 = mb->calibration_valid ? mb->rc_code : UINT32_MAX;
+    if (cmd->a0 == S2_AMT_LITE_MEASURE_RC) {
+        rsp->v1 = mb->rc_valid_mask;
+        rsp->v2 = ((mb->rc_code_port[1] & 0xffu) << 8) | (mb->rc_code_port[0] & 0xffu);
+        rsp->v3 = mb->calibration_valid ? mb->rc_code : UINT32_MAX;
+    } else if (cmd->a0 == S2_AMT_LITE_CAL_DCOC) {
+        rsp->v1 = mb->dcoc_valid_mask;
+        rsp->v2 = mb->dcoc_before_rms;
+        rsp->v3 = mb->dcoc_after_rms;
+    } else if (cmd->a0 == S2_AMT_LITE_SET_RX_TRIM) {
+        rsp->v1 = mb->tune.lo_khz;
+        rsp->v2 = ((uint32_t)(uint8_t)mb->rx_gain_trim[0] << 0)
+                | ((uint32_t)(uint8_t)mb->rx_gain_trim[1] << 8)
+                | ((uint32_t)(uint8_t)mb->rx_gain_trim[2] << 16)
+                | ((uint32_t)(uint8_t)mb->rx_gain_trim[3] << 24);
+        rsp->v3 = mb->calibration_valid ? mb->rc_code : UINT32_MAX;
+    } else {
+        rsp->v1 = mb->tune.lo_khz;
+        rsp->v2 = mb->tune.nco_step;
+        rsp->v3 = mb->calibration_valid ? mb->rc_code : UINT32_MAX;
+    }
     if (rsp->status == S2_AMT_LITE_OK && mb->tune.lo_khz > 0u) {
         g_ap_csi_freq_khz = mb->tune.lo_khz;
     }
@@ -2362,6 +2403,7 @@ static void handle_usb_cmd(const struct s2_usb_cmd *c)
         }
         const uint32_t ring_base  = S2_IQ_RING_SAFE_BASE;
         const uint32_t cp_aw      = (ants == 4u) ? 0u : ((ants == 2u) ? 1u : ant_word_off);
+        g_ap_csi_ant_mask = 0u;
         g_dem_idx_off   = 0u;
         g_dem_skip_note = 0u;
         if (do_init) {
@@ -2671,6 +2713,7 @@ static void handle_usb_cmd(const struct s2_usb_cmd *c)
             g_ofdm_dem.dc_q8 = s2_dc_q8(s2_auto_nco_read_hz(f_adc));
         }
         g_dem_acc = g_dem_bake_acc = g_dem_wd_acc = 0;
+        g_ap_csi_ant_mask = ant_mask;
         g_dem_idx_off   = 0u;
         g_dem_skip_note = 0u;
         g_dem_dc_on     = 0u;

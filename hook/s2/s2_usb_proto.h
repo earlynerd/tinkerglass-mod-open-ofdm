@@ -131,13 +131,53 @@ struct s2_ofdm_sym_pkt {
     uint16_t evm_q15;     /* +0x0a: mean constellation err * 32768 */
     float    band_pwr;    /* +0x0c: raw band power (for fade detector) */
     int16_t  dl_iq[6];    /* +0x10: 3 equalized+normalized datalink QPSK symbols (Q12: 1.0 = 4096) */
-    uint32_t reserved;    /* +0x1c: reserved / 32-byte alignment */
+    uint32_t reserved;    /* +0x1c: inline live per-antenna telemetry (0 = absent/legacy .s2sym):
+                           *        [31:28] tag = 0x8 | ant (0=R0, 1=R1, 2=A2, 3=A3)
+                           *        [27]    clipped (1 = excluded by clip_mask)
+                           *        [26]    active  (1 = enabled in ant_mask)
+                           *        [25:20] share_q6 (MRC combining share >> 2, 0..63)
+                           *        [19:12] gain_db + 64 (covers -64..+191 dB)
+                           *        [11:0]  rms (clamped 0..4095) */
     uint8_t  nib[448];    /* +0x20: 896 packed 4-bit 16-QAM nibbles for carriers K=-444..+444
                            *        j=0..888: low nibble = even j, high nibble = odd j
                            *        bit0=(re>0), bit1=(im>0), bit2=(|re|>0.67), bit3=(|im|>0.67) */
 };
 
 _Static_assert(sizeof(struct s2_ofdm_sym_pkt) == 480u, "s2_ofdm_sym_pkt size");
+
+#define S2_OFDM_PKT_TELEM_TAG_MASK    0xf0000000u
+#define S2_OFDM_PKT_TELEM_TAG_BASE    0x80000000u
+#define S2_OFDM_PKT_TELEM_TAG_VALID(w) (((w) & 0xc0000000u) == 0x80000000u)
+
+static inline uint32_t s2_ofdm_pkt_pack_ant_telem(uint32_t ant, uint32_t active, uint32_t clipped,
+                                                  uint32_t share_q8, int32_t gain_db, uint32_t rms)
+{
+    int32_t g = gain_db + 64;
+    if (g < 0)   g = 0;
+    if (g > 255) g = 255;
+    if (rms > 4095u) rms = 4095u;
+    return S2_OFDM_PKT_TELEM_TAG_BASE
+         | ((ant & 3u) << 28)
+         | ((clipped ? 1u : 0u) << 27)
+         | ((active ? 1u : 0u) << 26)
+         | (((share_q8 >> 2) & 0x3fu) << 20)
+         | (((uint32_t)g & 0xffu) << 12)
+         | (rms & 0xfffu);
+}
+
+static inline int s2_ofdm_pkt_unpack_ant_telem(uint32_t w, uint32_t *ant, uint32_t *active,
+                                               uint32_t *clipped, uint32_t *share_q8,
+                                               int32_t *gain_db, uint32_t *rms)
+{
+    if (!S2_OFDM_PKT_TELEM_TAG_VALID(w)) return 0;
+    if (ant)      *ant      = (w >> 28) & 3u;
+    if (clipped)  *clipped  = (w >> 27) & 1u;
+    if (active)   *active   = (w >> 26) & 1u;
+    if (share_q8) *share_q8 = (((w >> 20) & 0x3fu) << 2) | (((w >> 20) & 0x3fu) >> 4);
+    if (gain_db)  *gain_db  = (int32_t)((w >> 12) & 0xffu) - 64;
+    if (rms)      *rms      = w & 0xfffu;
+    return 1;
+}
 
 struct s2_usb_cmd {
     uint32_t magic;

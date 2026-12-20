@@ -16,9 +16,11 @@ enum s2_amt_lite_command {
     S2_AMT_LITE_CONFIGURE = 3,       /* args: center kHz, Band 4 RX mask, signed gain dB */
     S2_AMT_LITE_START = 4,           /* args: 0, 0, 0 */
     S2_AMT_LITE_STOP = 5,            /* args: 0, 0, 0 */
-    S2_AMT_LITE_MEASURE_RC = 6,      /* args: RFIC port, signed reference trim, 0 */
+    S2_AMT_LITE_MEASURE_RC = 6,      /* args: RFIC port (0/1, or 2=both), signed reference trim, 0 */
     S2_AMT_LITE_SET_GAIN = 7,        /* args: ant_mask, signed gain_ant2_db, signed gain_ant3_db */
     S2_AMT_LITE_SET_NCO = 8,         /* args: nco_step, 0, 0 */
+    S2_AMT_LITE_SET_RX_TRIM = 9,     /* args: packed 4 x int8 Band 4 LUT step trims (A0..A3), 0, 0 */
+    S2_AMT_LITE_CAL_DCOC = 10,       /* args: ant_mask (0=active), mode (0=cal, 1=reset 0x08), 0 */
 };
 
 enum s2_amt_lite_state {
@@ -79,11 +81,21 @@ struct s2_amt_lite_mailbox {
     uint32_t rxdfe_done_ant3;
     uint32_t dma_cursor;
     uint32_t rf_reg_check;
+    /* Phase E3 calibration extensions (append-only after +0xa0 for ABI compatibility) */
+    uint32_t rc_code_port[2];    /* +0xa0: per-port RC cal result (port0=RFIC0, port1=RFIC1) */
+    uint32_t rc_valid_mask;      /* +0xa8: bit0=RFIC0 valid, bit1=RFIC1 valid */
+    int8_t   rx_gain_trim[4];    /* +0xac: per-antenna Band 4 factory AMT LUT step trim */
+    uint8_t  dcoc_cal[4][4];     /* +0xb0: per-antenna RFIC B5/B6 analog DCOC regs [4e..51] */
+    uint32_t dcoc_valid_mask;    /* +0xc0: bit a = antenna a analog DCOC calibrated */
+    uint32_t dcoc_before_rms;    /* +0xc4: packed 4 x uint8 pre-cal |DC_I|+|DC_Q| residual */
+    uint32_t dcoc_after_rms;     /* +0xc8: packed 4 x uint8 post-cal |DC_I|+|DC_Q| residual */
+    uint32_t reserved_ext;       /* +0xcc: pad to 0xd0 */
 };
 
 _Static_assert(offsetof(struct s2_amt_lite_mailbox, req_seq) == 0x10u, "AMT Lite request layout");
 _Static_assert(offsetof(struct s2_amt_lite_mailbox, rsp_seq) == 0x24u, "AMT Lite response layout");
 _Static_assert(offsetof(struct s2_amt_lite_mailbox, tune) == 0x38u, "AMT Lite tune layout");
-_Static_assert(sizeof(struct s2_amt_lite_mailbox) == 0xa0u, "AMT Lite mailbox size");
+_Static_assert(offsetof(struct s2_amt_lite_mailbox, rc_code_port) == 0xa0u, "AMT Lite ext layout");
+_Static_assert(sizeof(struct s2_amt_lite_mailbox) == 0xd0u, "AMT Lite mailbox size");
 
 #endif

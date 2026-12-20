@@ -106,6 +106,11 @@ static void set_calibration(int32_t reference_trim, uint32_t rc_code)
 {
     mailbox.reference_trim = reference_trim;
     mailbox.rc_code = rc_code;
+    mailbox.rc_code_port[0] = rc_code;
+    mailbox.rc_code_port[1] = rc_code;
+    mailbox.rc_valid_mask = 0x03u;
+    s2_amt_lite_rf_set_port_rc(0u, rc_code);
+    s2_amt_lite_rf_set_port_rc(1u, rc_code);
     mailbox.calibration_valid = 1u;
     discard_tune();
 }
@@ -122,17 +127,70 @@ static uint32_t dispatch(uint32_t op, uint32_t a0, uint32_t a1, uint32_t a2)
         set_calibration((int32_t)a0, a1);
         return S2_AMT_LITE_OK;
     case S2_AMT_LITE_MEASURE_RC: {
-        if (a0 >= 2u || (int32_t)a1 < -10000000 || a2 != 0u) return S2_AMT_LITE_BAD_ARGUMENT;
+        if (a0 > 2u || (int32_t)a1 < -10000000 || a2 != 0u) return S2_AMT_LITE_BAD_ARGUMENT;
+        if (a0 == 2u) {
+            uint32_t rc0 = 16u, rc1 = 16u;
+            enum s2_amt_lite_status s0 = s2_amt_lite_measure_rc(0u, &rc0);
+            enum s2_amt_lite_status s1 = s2_amt_lite_measure_rc(1u, &rc1);
+            if (s0 == S2_AMT_LITE_OK && s1 == S2_AMT_LITE_OK) {
+                mailbox.reference_trim  = (int32_t)a1;
+                mailbox.rc_code_port[0] = rc0;
+                mailbox.rc_code_port[1] = rc1;
+                mailbox.rc_valid_mask   = 0x03u;
+                mailbox.rc_code         = rc1;
+                mailbox.calibration_valid = 1u;
+                discard_tune();
+                return S2_AMT_LITE_OK;
+            }
+            if (s0 == S2_AMT_LITE_TIMEOUT || s1 == S2_AMT_LITE_TIMEOUT) {
+                mailbox.calibration_valid = 0u;
+                discard_tune();
+            }
+            return (s0 != S2_AMT_LITE_OK) ? s0 : s1;
+        }
         uint32_t rc_code;
         enum s2_amt_lite_status status = s2_amt_lite_measure_rc(a0, &rc_code);
         if (status == S2_AMT_LITE_OK) {
-            set_calibration((int32_t)a1, rc_code);
+            mailbox.reference_trim   = (int32_t)a1;
+            mailbox.rc_code_port[a0] = rc_code;
+            mailbox.rc_valid_mask   |= (1u << a0);
+            mailbox.rc_code          = rc_code;
+            mailbox.calibration_valid = 1u;
+            discard_tune();
         } else if (status == S2_AMT_LITE_TIMEOUT) {
             /* An incomplete hardware calibration invalidates earlier settings. */
             mailbox.calibration_valid = 0u;
             discard_tune();
         }
         return status;
+    }
+    case S2_AMT_LITE_SET_RX_TRIM: {
+        int8_t tr[4];
+        for (unsigned a = 0u; a < 4u; a++) {
+            tr[a] = (int8_t)((a0 >> (a << 3)) & 0xffu);
+            mailbox.rx_gain_trim[a] = tr[a];
+        }
+        s2_amt_lite_rf_set_rx_trim(tr);
+        return S2_AMT_LITE_OK;
+    }
+    case S2_AMT_LITE_CAL_DCOC: {
+        if (mailbox.state != S2_AMT_LITE_RUNNING) return S2_AMT_LITE_NOT_PREPARED;
+        uint32_t mask = a0 ? (a0 & 0x0fu) : mailbox.tune.ant_mask;
+        uint8_t cal[4][4];
+        for (unsigned a = 0u; a < 4u; a++) {
+            for (unsigned r = 0u; r < 4u; r++) cal[a][r] = mailbox.dcoc_cal[a][r];
+        }
+        uint32_t vmask = 0u, b_rms = 0u, a_rms = 0u;
+        enum s2_amt_lite_status st = s2_amt_lite_cal_dcoc(mask, a1, cal, &vmask, &b_rms, &a_rms);
+        if (st == S2_AMT_LITE_OK) {
+            for (unsigned a = 0u; a < 4u; a++) {
+                for (unsigned r = 0u; r < 4u; r++) mailbox.dcoc_cal[a][r] = cal[a][r];
+            }
+            mailbox.dcoc_valid_mask = vmask;
+            mailbox.dcoc_before_rms = b_rms;
+            mailbox.dcoc_after_rms  = a_rms;
+        }
+        return st;
     }
     case S2_AMT_LITE_CONFIGURE:
         if (mailbox.state == S2_AMT_LITE_RUNNING) {

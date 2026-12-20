@@ -13,7 +13,11 @@
 
 typedef struct {
     unsigned ants;          /* active antenna bit: 1u << ant (0=R0, 1=R1, 2=A2, 3=A3) */
-    uint32_t ant_pwr[4];    /* live RXDFE_POWER(0..3) & 0xffffff */
+    uint32_t ant_pwr[4];    /* live RXDFE_POWER(0..3) & 0xffffff (legacy fallback) */
+    int      ant_db[4];     /* live per-antenna RF level in dBm (0=R0, 1=R1, 2=A2, 3=A3) */
+    uint8_t  ant_share[4];  /* live per-antenna MRC combining share (0..255) */
+    unsigned clip_mask;     /* hardware-indexed 4-bit clipping-excluded antenna mask */
+    int      have_ant_telem;/* 1 when ant_db/ant_share/clip_mask came from live inline telemetry */
     int locked;             /* 1 when OFDM locked */
     int video;              /* 1 when receiving live frames */
     int signal_db;          /* RF level est_dbm(peak, gain_db) */

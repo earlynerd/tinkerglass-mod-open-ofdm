@@ -301,21 +301,10 @@ void s2_amt_lite_rxdfe_poll(uint32_t *done_ant2, uint32_t *done_ant3, uint32_t *
     }
 }
 
-void s2_amt_lite_rxdfe_set_nco(uint32_t nco_step)
+static void rxdfe_strobe_boundary(void)
 {
-    for (unsigned lane = 0u; lane < RXDFE_NUM_LANES; lane++) {
-        for (uint32_t s = 0u; s < DESC_RING_SLOTS; s++) {
-            g_desc_ring[lane][s][29] = nco_step;
-        }
-    }
-    cm7_dsb();
     if (g_active_mask == 0u) return;
 
-    /* Glitchless descriptor-boundary advance (ZERO lane reset, ZERO DCOC reset!):
-     * With QUEUE_TARGET=1, only the active descriptor is in flight.
-     * After updating g_desc_ring[*][*][29], submit 1 fresh descriptor (slot N+1)
-     * so hardware fetches the NEW nco_step, then fire the RXDFE boundary event
-     * and wait for done++ so the new NCO is guaranteed latched before returning! */
     uint32_t done_before[RXDFE_NUM_LANES] = { 0u, 0u, 0u, 0u };
     for (unsigned lane = 0u; lane < RXDFE_NUM_LANES; lane++) {
         if ((g_active_mask & (1u << lane)) == 0u) continue;
@@ -355,6 +344,103 @@ void s2_amt_lite_rxdfe_set_nco(uint32_t nco_step)
         if (ready) break;
         cm7_nop();
     }
+}
+
+void s2_amt_lite_rxdfe_set_nco(uint32_t nco_step)
+{
+    for (unsigned lane = 0u; lane < RXDFE_NUM_LANES; lane++) {
+        for (uint32_t s = 0u; s < DESC_RING_SLOTS; s++) {
+            g_desc_ring[lane][s][29] = nco_step;
+        }
+    }
+    cm7_dsb();
+    rxdfe_strobe_boundary();
+}
+
+void s2_amt_lite_rxdfe_set_dcoc_bypass(int bypass)
+{
+    for (unsigned lane = 0u; lane < RXDFE_NUM_LANES; lane++) {
+        for (uint32_t s = 0u; s < DESC_RING_SLOTS; s++) {
+            if (bypass) g_desc_ring[lane][s][6] |= 0x00400000u;
+            else        g_desc_ring[lane][s][6] &= ~0x00400000u;
+        }
+    }
+    cm7_dsb();
+    rxdfe_strobe_boundary();
+}
+
+int s2_amt_lite_rxdfe_measure_dc(uint32_t ant_mask, int32_t mean_i[4], int32_t mean_q[4])
+{
+    for (unsigned a = 0u; a < 4u; a++) {
+        mean_i[a] = 0;
+        mean_q[a] = 0;
+    }
+    uint32_t mask = (ant_mask ? ant_mask : g_active_mask) & 0x0fu;
+    if (mask == 0u || g_active_mask == 0u) return 0;
+
+    /* Keep RXDFE descriptors fed while waiting ~250 us for fresh settled DMA samples */
+    uint32_t cur0 = S2_REG32(DUMP_DMA_BASE + 0x5cu);
+    uint32_t cur1 = cur0;
+    uint32_t advanced = 0u;
+    for (uint32_t iter = 0u; iter < 500u; iter++) {
+        s2_amt_lite_rxdfe_poll((uint32_t *)0, (uint32_t *)0, &cur1);
+        for (volatile uint32_t d = 0u; d < 64u; d++) cm7_nop();
+        if (cur1 >= IQ_RING_ADDR && cur1 < IQ_RING_ADDR + IQ_RING_LEN && cur0 >= IQ_RING_ADDR) {
+            uint32_t diff = (cur1 - cur0) & (IQ_RING_LEN - 1u);
+            if (diff >= 4096u && iter >= 40u) { advanced = 1u; break; }
+        }
+    }
+    if (!advanced || cur1 < IQ_RING_ADDR || cur1 >= IQ_RING_ADDR + IQ_RING_LEN) return 0;
+
+    /* Count active lanes to determine DMA word format (8-bit 4-ant vs 16-bit 1/2-ant) */
+    uint32_t n_active = 0u;
+    uint32_t slot_to_ant[2] = { 2u, 3u };
+    for (unsigned a = 0u; a < 4u; a++) {
+        if (g_active_mask & (1u << a)) {
+            if (n_active < 2u) slot_to_ant[n_active] = a;
+            n_active++;
+        }
+    }
+
+    const uint32_t n_samps = 256u;
+    const uint32_t ring_mask = IQ_RING_LEN - 1u;
+    uint32_t off = ((cur1 - IQ_RING_ADDR) - n_samps * 8u) & ring_mask;
+    off &= ~7u;
+
+    int32_t si[4] = { 0, 0, 0, 0 };
+    int32_t sq[4] = { 0, 0, 0, 0 };
+    if (n_active > 2u) {
+        /* 4-ant 8-bit packed format: {a0_i, a0_q, a1_i, a1_q, a2_i, a2_q, a3_i, a3_q} */
+        for (uint32_t k = 0u; k < n_samps; k++) {
+            const volatile int8_t *p = (const volatile int8_t *)(uintptr_t)(IQ_RING_ADDR + off);
+            si[0] += p[0]; sq[0] += p[1];
+            si[1] += p[2]; sq[1] += p[3];
+            si[2] += p[4]; sq[2] += p[5];
+            si[3] += p[6]; sq[3] += p[7];
+            off = (off + 8u) & ring_mask;
+        }
+        /* Return Q4 mean (16 = 1.0 LSB of 8-bit ADC) for crisp binary search resolution */
+        for (unsigned a = 0u; a < 4u; a++) {
+            mean_i[a] = si[a] / 16;
+            mean_q[a] = sq[a] / 16;
+        }
+    } else {
+        /* 1/2-ant 16-bit format: {slot0_i, slot0_q, slot1_i, slot1_q} */
+        uint32_t a0 = slot_to_ant[0];
+        uint32_t a1 = (n_active >= 2u) ? slot_to_ant[1] : a0;
+        for (uint32_t k = 0u; k < n_samps; k++) {
+            const volatile int16_t *p = (const volatile int16_t *)(uintptr_t)(IQ_RING_ADDR + off);
+            si[a0] += p[0]; sq[a0] += p[1];
+            if (n_active >= 2u) { si[a1] += p[2]; sq[a1] += p[3]; }
+            off = (off + 8u) & ring_mask;
+        }
+        /* Return Q0 mean (1 = 1.0 LSB of 16-bit ADC) */
+        for (unsigned a = 0u; a < 4u; a++) {
+            mean_i[a] = si[a] / 256;
+            mean_q[a] = sq[a] / 256;
+        }
+    }
+    return 1;
 }
 
 void s2_amt_lite_rxdfe_stop(void)

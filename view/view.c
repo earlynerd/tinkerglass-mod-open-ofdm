@@ -182,6 +182,24 @@ static uint64_t g_hud_word;   /* peak (0..15) | (gain+128)<<16 | ant_mask<<24 | 
 static int      g_hud_evm10;
 static int      g_hud_ch_idx = -1;
 static uint32_t g_hud_ant_pwr[4];
+static uint32_t g_hud_ant_pkt[4]; /* packed S2_OFDM_PKT_TELEM words (0=R0, 1=R1, 2=A2, 3=A3) */
+static int      g_hud_ant_fmt8;   /* 1 in 4-ant 8-bit packed mode (rms scaled x56 vs x3 in 16-bit) */
+
+static void hud_reset_ant_telem(int fmt8) {
+    __atomic_store_n(&g_hud_ant_fmt8, fmt8 ? 1 : 0, __ATOMIC_RELAXED);
+    for (int a = 0; a < 4; a++) __atomic_store_n(&g_hud_ant_pkt[a], 0u, __ATOMIC_RELAXED);
+}
+
+static inline void hud_ingest_pkt_telem(uint32_t reserved) {
+    if (S2_OFDM_PKT_TELEM_TAG_VALID(reserved)) {
+        __atomic_store_n(&g_hud_ant_pkt[(reserved >> 28) & 3u], reserved, __ATOMIC_RELAXED);
+    }
+}
+
+static int hud_ant_dbm_from_rms(uint32_t rms, int gain_db, int fmt8) {
+    const uint32_t eq_pk = fmt8 ? (rms * 56u) : (rms * 3u);
+    return est_dbm(eq_pk, gain_db);
+}
 static int      g_show_osd = 1;
 static int      g_diversity = 1;
 static int      g_aspect = 0;      /* 0 = 16:9 fullscreen (1920x1080), 1 = native 1:1 */
@@ -228,6 +246,25 @@ static void hud_sample(hud_in_t *in) {
     memset(in, 0, sizeof *in);
     in->ants = ants ? ants : (1u << 2);
     for (int a = 0; a < 4; a++) in->ant_pwr[a] = __atomic_load_n(&g_hud_ant_pwr[a], __ATOMIC_RELAXED);
+    const int fmt8 = __atomic_load_n(&g_hud_ant_fmt8, __ATOMIC_RELAXED);
+    int have_t = 0;
+    unsigned live_ants = 0u;
+    for (int a = 0; a < 4; a++) {
+        const uint32_t tw = __atomic_load_n(&g_hud_ant_pkt[a], __ATOMIC_RELAXED);
+        uint32_t ta = 0u, act = 0u, clp = 0u, sh = 0u, rms = 0u;
+        int32_t gdb = 0;
+        if (s2_ofdm_pkt_unpack_ant_telem(tw, &ta, &act, &clp, &sh, &gdb, &rms)) {
+            have_t = 1;
+            if (act) live_ants |= (1u << a);
+            if (clp) in->clip_mask |= (1u << a);
+            in->ant_share[a] = (uint8_t)sh;
+            in->ant_db[a]    = hud_ant_dbm_from_rms(rms, (int)gdb, fmt8);
+        }
+    }
+    if (have_t) {
+        if (live_ants) in->ants = live_ants;
+        in->have_ant_telem = 1;
+    }
     in->locked = locked;
     in->video = locked;
     in->signal_db = est_dbm(peak, gain);
@@ -935,6 +972,7 @@ static int run_live_s2(int freq_mhz, int band_sel, int use_nco, int gain_db, int
         const int ant_mode = !div_on ? 0 : (l1c_path ? 4 : 2);
         const unsigned ant_mask = (ant_mode == 4) ? 0x0fu : (ant_mode ? ((1u << 2) | (1u << 3)) : (1u << 2));
         __atomic_store_n(&g_div_changed, 0, __ATOMIC_RELAXED);
+        hud_reset_ant_telem(ant_mode == 4);
         hud_update_state(0u, gain_db, ant_mask, 0, NULL, 0.0, ch_idx);
         snprintf(detail, sizeof detail, "%s %d MHz (%s %d-ant S2)",
                  ofdm_ch_label(freq_mhz), freq_mhz, ofdm_band_name(band), ant_mode ? ant_mode : 1);
@@ -1017,6 +1055,7 @@ static int run_live_s2(int freq_mhz, int band_sel, int use_nco, int gain_db, int
             for (size_t i = 0; i < cnt; i++) {
                 if (pkts[i].magic != S2_OFDM_SYM_PKT_MAGIC) continue;
                 last_bpwr = pkts[i].band_pwr;
+                hud_ingest_pkt_telem(pkts[i].reserved);
                 ofdm_frontend_push_s2_pkt(fe, pkts[i].sym_idx, pkts[i].ph, pkts[i].flags,
                                           pkts[i].inner_q15, pkts[i].evm_q15, pkts[i].band_pwr,
                                           pkts[i].dl_iq, pkts[i].nib, on_live_frame, &pic);
@@ -1070,15 +1109,42 @@ static int run_live_s2(int freq_mhz, int band_sel, int use_nco, int gain_db, int
                 uint64_t dc = rst.chunks - prev_chunks;
                 prev_chunks = rst.chunks;
                 const uint64_t log_shown = __atomic_load_n(&lctx.shown_frames, __ATOMIC_RELAXED);
-                char pt[192], logline[640];
+                char pt[192], antbuf[160] = "", logline[800];
                 pic_times(&pic, pt, sizeof pt);
+                {
+                    int any_t = 0;
+                    unsigned cmask = 0u;
+                    char *ap = antbuf;
+                    size_t arem = sizeof antbuf;
+                    const int fmt8 = (ant_mode == 4);
+                    for (int a = 0; a < 4; a++) {
+                        uint32_t tw = __atomic_load_n(&g_hud_ant_pkt[a], __ATOMIC_RELAXED);
+                        uint32_t act = 0u, clp = 0u, sh = 0u, rms = 0u;
+                        int32_t gdb = 0;
+                        if (s2_ofdm_pkt_unpack_ant_telem(tw, NULL, &act, &clp, &sh, &gdb, &rms) && act) {
+                            if (!any_t) {
+                                int n = snprintf(ap, arem, " | ant:");
+                                if (n > 0 && (size_t)n < arem) { ap += n; arem -= (size_t)n; }
+                                any_t = 1;
+                            }
+                            if (clp) cmask |= (1u << a);
+                            const int adb = hud_ant_dbm_from_rms(rms, (int)gdb, fmt8);
+                            const int pct = (int)((sh * 100u + 127u) / 255u);
+                            int n = snprintf(ap, arem, " A%d=%ddBm(%+d,%u,%d%%)", a, adb, (int)gdb, rms, pct);
+                            if (n > 0 && (size_t)n < arem) { ap += n; arem -= (size_t)n; }
+                        }
+                    }
+                    if (any_t && cmask) {
+                        snprintf(ap, arem, " clip=0x%x", cmask);
+                    }
+                }
                 snprintf(logline, sizeof logline,
-                         "open_ofdm (s2): %dMHz %d-ant chunks/2s=%llu rdrop=%u locked=%d mode=%s frames=%llu shown=%llu rep=%llu drop=%llu evm=%.1fdB | %s\n",
+                         "open_ofdm (s2): %dMHz %d-ant chunks/2s=%llu rdrop=%u locked=%d mode=%s frames=%llu shown=%llu rep=%llu drop=%llu evm=%.1fdB%s | %s\n",
                          freq_mhz, ant_mode ? ant_mode : 1, (unsigned long long)dc, rst.ring_drops,
                          st.locked, st.mode ? st.mode->name : "?",
                          (unsigned long long)st.frames, (unsigned long long)log_shown,
                          (unsigned long long)__atomic_load_n(&pic.ps.replaced, __ATOMIC_RELAXED),
-                         (unsigned long long)st.dropped, st.evm_db, pt);
+                         (unsigned long long)st.dropped, st.evm_db, antbuf, pt);
                 if (g_later.running) later_to(LATER_LOG, "", logline, 0);
                 else fputs(logline, stderr);
                 if (st.locked) {
@@ -1330,7 +1396,8 @@ static int run_live_eval_s2(int freq_mhz, ofdm_band_t band, int two_ant, int gai
     pthread_t pic_th;
     pthread_create(&pic_th, NULL, eval_pic_worker_fn, &ectx);
 
-    uint64_t syms = 0u;
+    uint64_t syms = 0u, telem_tagged = 0u;
+    uint32_t last_ant_pkt[4] = { 0u, 0u, 0u, 0u };
     while (!g_stop && now_us() < end_us) {
         size_t cnt = 0u;
         const struct s2_ofdm_sym_pkt *pkts = s2_radio_next(200, &cnt);
@@ -1346,6 +1413,10 @@ static int run_live_eval_s2(int freq_mhz, ofdm_band_t band, int two_ant, int gai
         if (dump_f && cnt > 0u) (void)fwrite(pkts, sizeof pkts[0], cnt, dump_f);
         for (size_t i = 0; i < cnt; i++) {
             if (pkts[i].magic != S2_OFDM_SYM_PKT_MAGIC) continue;
+            if (S2_OFDM_PKT_TELEM_TAG_VALID(pkts[i].reserved)) {
+                last_ant_pkt[(pkts[i].reserved >> 28) & 3u] = pkts[i].reserved;
+                telem_tagged++;
+            }
             ofdm_frontend_push_s2_pkt(fe, pkts[i].sym_idx, pkts[i].ph, pkts[i].flags,
                                       pkts[i].inner_q15, pkts[i].evm_q15, pkts[i].band_pwr,
                                       pkts[i].dl_iq, pkts[i].nib, on_eval_frame, &ectx);
@@ -1384,6 +1455,21 @@ static int run_live_eval_s2(int freq_mhz, ofdm_band_t band, int two_ant, int gai
             (unsigned long long)st.frames, (unsigned long long)st.dropped, (unsigned long long)st.held,
             (unsigned long long)ectx.replaced, st.locked, st.mode ? st.mode->name : "?", st.evm_db,
             (unsigned long long)osd->packets, (unsigned long long)osd->bad);
+    if (telem_tagged > 0u) {
+        const int fmt8 = (two_ant == 4);
+        fprintf(stderr, "[live-eval] pkt_telem (tagged=%llu/%llu):",
+                (unsigned long long)telem_tagged, (unsigned long long)syms);
+        for (int a = 0; a < 4; a++) {
+            uint32_t act = 0u, clp = 0u, sh = 0u, rms = 0u;
+            int32_t gdb = 0;
+            if (s2_ofdm_pkt_unpack_ant_telem(last_ant_pkt[a], NULL, &act, &clp, &sh, &gdb, &rms)) {
+                fprintf(stderr, " A%d[%s%s]=%ddBm(g=%+d,rms=%u,sh=%u)",
+                        a, act ? "on" : "off", clp ? ",clip" : "",
+                        hud_ant_dbm_from_rms(rms, (int)gdb, fmt8), (int)gdb, rms, sh);
+            }
+        }
+        fprintf(stderr, "\n");
+    }
     struct s2_ofdm_telem tm;
     if (s2_radio_telem(&tm) == 0) {
         if (tm.ant_mask == 0x0fu) {

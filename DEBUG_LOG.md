@@ -56,3 +56,21 @@
   - Real OTA 4-scenario replay (`test/ofdm_replay_eval.py` on `ota_r8_2ant_lin.iq`): **4/4 PASS** (`-21.20..-21.22 dB`, `cp_offset_anchor` `CP=+8(4)` `bad_vis=0`, `endurance_loop_ramp` `-19.50 dB` PASS).
   - Zero-VTX live streaming RT headroom: 4-ant **`ap_ovr=0`, `ap_avg=984 µs [dsp=978 ap=760]`, `max=995 µs`, `skips=0`, `restarts=0`**; 2-ant **`ap_ovr=0`, `ap_avg=653 µs [dsp=647 ap=606]`, `max=682 µs`, `skips=0`, `restarts=0`**.
   - Builds & unit checks: `hook/build_ap_ofdm.py --check --target all` PASS (`ap_ofdm.bin` `138,972 B`, `cp_ofdm.bin` `40,108 B`), `dsp/build_dsp.py --check` PASS, `test_ofdm_e2e` ALL PASS (6/6). Stock O4 restored cleanly.
+
+## 2026-12-20 — Phase E2/E3: Live 4-ant HUD telemetry, per-port `MEASURE_RC`, factory `amt.bin` trims & analog DCOC audit
+
+- **Observed on bench (first silicon run of `MEASURE_RC` & `CAL_DCOC`):**
+  1. Initial `S2_AMT_LITE_MEASURE_RC(2, 0, 0)` returned saturated `rc0=31, rc1=31` (max 5-bit value, which would narrow the 33 MHz analog LPF by ~30% to `cap=0x99`).
+  2. Initial 4-ant 8-bit `CAL_DCOC` had a false positive `valid=0x2` on random noise (`span >= 8` in Q4), while 2-ant 16-bit showed raw pre-digital-DCOC DC offset `before=[0,0,0,1]` LSB out of 32,768.
+- **Root causes (confirmed from stock L1C SRAM `0x7301a918` / `0x7301cffa` & ITCM `0x7100e904`):**
+  1. `hook/l1c/rfic.c:260` cleared bank-1 `0x54=0x00` in `rfic_cold_init()` and omitted stock `0x2918` (`0x7c01, 0x471f, 0x541f, 0x5627, 0x5800, 0x7c00`), leaving the RFIC reference/clock LDOs off during RC calibration (and polled with ~5 µs `nop` loop instead of stock `delay_us(10)`).
+  2. Stock L1C leaves RFIC banks 5/6 `0x4e..0x51 = 0x08` during `AMT_TUNE` (verified via live `S2_USB_OP_RFIC_DUMP` on stock L1C); raw 16-bit pre-digital DC offset is already `<= 1 LSB`, and the `~11..16 Q4` mean in 4-ant 8-bit mode is the `-0.5 LSB` floor-truncation bias of `int16 >> 8` (already cancelled by DSP `OP_OFDM_UNPACK_4ANT`).
+- **Fixes applied:**
+  - `hook/l1c/rfic.c`, `hook/l1c/rxdfe.{h,c}`, `hook/l1c_ofdm.c`, `hook/s2/s2_l1c_amt_lite.h`, `view/s2_radio.c`: Enabled bank-1 `0x47/0x54=0x1f` + `0x5627/0x5800` + `delay_us(10)` in `s2_amt_lite_measure_rc()`, added per-port `rc_code_port[2]` + per-port LPF cap calculation, added read-only `/cali/sdr/nvram/amt.bin` Band 4 flatness trim loading (`+0x50 + 0x608 + ant*30` indexed from `5725 MHz`) via `S2_AMT_LITE_SET_RX_TRIM`, and raised `CAL_DCOC` noise guard to `span >= 32`.
+  - `hook/s2/s2_usb_proto.h`, `hook/ap_ofdm.c`, `view/hud.{h,c}`, `view/view.c`: Multiplexed live per-antenna AGC gain, RMS, MRC share, active bit, and `clip_mask` into `s2_ofdm_sym_pkt.reserved` (`0x8..0xB` tag, 0 extra USB bytes, backward compatible with `reserved == 0`) to drive independent 4-antenna HUD bars (`R0/R1/A2/A3`) and clipping dimming.
+- **Verification (real Goggles 3 silicon, zero external VTX):**
+  - Live per-port `MEASURE_RC(both)`: **`rc0=19` (RFIC0, `cap=0x7b`), `rc1=16` (RFIC1, `cap=0x74` — exact match to stock 5917 MHz capture `0x7774`)**.
+  - Factory `amt.bin` Band 4 trims @ 5917 MHz: **`[-2, +0, +0, +0]` steps** (+4 dB on ANT0).
+  - Analog DCOC audit: `valid=0x0` (zero false positives, `0x08` preserved), 2-ant 16-bit `before=[0,0,1,0]`, 4-ant 8-bit `before=[7,10,14,13]` Q4.
+  - Zero-VTX live streaming: 4-ant **`ap_ovr=0, ap_avg=984 µs [dsp=978 ap=770], max=996 µs, skips=0`**, `pkt_telem tagged=37088/37088`; 2-ant **`ap_ovr=0, ap_avg=662 µs [dsp=656 ap=618], max=689 µs, skips=0`**, `pkt_telem tagged=37088/37088`.
+  - Unit & regression checks: `test_hud_4ant` PASS, `test_ofdm_e2e` ALL PASS (6/6), `ofdm_replay_eval.py` **4/4 PASS** (`-21.20..-21.22 dB`, `cp_offset_anchor CP=+8(4) bad_vis=0`), `build_ap_ofdm.py --check --target all` PASS (`ap_ofdm.bin` `139,464 B`, `cp_ofdm.bin` `40,108 B`), `dsp/build_dsp.py --check` PASS, `l1c_ofdm.bin` `21,008 / 65,536 B`. Stock O4 restored cleanly.
