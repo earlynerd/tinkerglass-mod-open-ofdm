@@ -49,15 +49,15 @@ This document is the **active canonical roadmap** for OpenOFDM (`earlynerd/tinke
 [5.8 GHz ANT0 + ANT1 + ANT2 + ANT3]
    -> Sparrow2 RFIC + RXDFE (native 27.000 MS/s 4-ant 0x0f, 33 MHz LPF, HW DCOC + IQMC + NCO)
    -> Sparrow2 CEVA-XC DSP  (VLIW: 4-ant DDMA/unpack -> 4-ant NCO -> 4x FFT1024 -> 4-ant per-subcarrier MRC -> 16-QAM slice)
-   -> Sparrow2 AP (+ CP*)   (local <1.25 ms 4-chain AGC + clip exclusion, symbol-slip, CFO/NCO, 4-ant weights, USB 3.0 framing)
+   -> Sparrow2 AP + CP      (AP: USB 3.0, AGC/clip exclusion, continual pilots, slip/NCO; CP: async 4-ant Viterbi comb/MRC weights)
    ======== USB 3.0 (12.27 MB/s packed 4-bit cells + MSP OSD + 4-ant telemetry) ========
    -> E3T Host (open_ofdm_view): NEON row-streaming IDCT + 16:9 upscale + 100 Hz beam-racing VIDEO0 + OSD + goggles DVR
-   (* CP 624 MHz Cortex-M7 is idle during streaming and available for 4-ant weight/tracking offload if Stage D0.3 requires it.)
+   (* Both AP and CP are 416 MHz Cortex-M7 cores with FPv5-SP FPU and WB-WA D-Cache on 0x73310000; CP runs under both stock L1C and --l1c-lite.)
 ```
 
-### Stage D0 — Evaluate & Resolve Unknowns (Pre-Flight Gates)
+### Stage D0 — Evaluate & Resolve Unknowns (Pre-Flight Gates) *(ALL PASSED `2026-12-19`)*
 
-Resolve all four open hardware/compute unknowns with targeted measurements **before** committing to full Stage D1 firmware changes.
+All five pre-flight hardware/compute gates (D0.1–D0.5) are resolved and verified on live Goggles 3 silicon and real OTA captures, locking the Stage D1 implementation design.
 
 #### D0.1 — Record 2-Antenna VLIW Silicon Headroom Budget *(PASSED `2026-12-19`)*
 - **Hardware verification (`dsp_pll=0x8524203f`, VLIW `assets/dsp_rpc.bin`, hard-float `assets/ap_ofdm.bin`):**
@@ -91,35 +91,79 @@ Resolve all four open hardware/compute unknowns with targeted measurements **bef
   5. **8-bit vs 16-bit 4-ant MRC EVM delta (1024-pt 889-carrier 16-QAM OFDM sim, 6 dB inter-antenna spread):**
      - At AGC target RMS `24–32` LSB in 8-bit (`0.000%` clipping): **`+0.03 dB`** at `-19.1 dB` EVM, **`+0.07–0.13 dB`** at `-24.1 dB` EVM, **`+0.19–0.37 dB`** at `-29.0 dB` EVM — easily passing `<= 0.5 dB`!
 
-#### D0.3 — AP (416 MHz M7) 4-Antenna Tracking/Weight Budget & CEVA-XC DMEM Map
-- **Unknown:** Hard-float AP took `~830 µs / 1,251.6 µs` for 2-antenna tracking/weight updates in Phase C; doubling comb-pilot channel estimation and MRC weight updates to 4 antennas could exceed AP's budget even while CEVA-XC has plenty of headroom. Also verify the 4-antenna double-buffered DMEM map (`Y0..Y3`, `W0..W3`, raw/scratch) inside CEVA-XC's `~380 KiB` usable DMEM (`0x20000..0x7EFFF`).
-- **Experiment:** Measure AP cycles for 4-chain incremental weight updates + pilot tracking (`hook/s2/s2_ofdm_demod.h`) and validate the 4-ant DMEM memory map in `CevaSim`.
-- **Exit gate & decision rule:**
-  - If AP `ap <= 1,000 µs` (`<= 80%` RT): keep 4-chain tracking on AP.
-  - If AP `ap > 1,000 µs` *(expected from D0.1: 2-ant AP is already `741–866 µs`)*: split work cleanly across Sparrow2's processors (mirroring O4's division of labor: CEVA-XC DSP for vector PHY, **idle 624 MHz CP Cortex-M7** for 4-chain comb-pilot estimation / MRC weight synthesis, and AP for USB 3.0 + AGC/control) — or offload comb-pilot accumulation to a small CEVA-XC VLIW kernel. Note: CP (`cp_ofdm.bin`) can run alongside both stock L1C and `--l1c-lite`.
+#### D0.3 — AP (416 MHz M7) vs CP (416 MHz M7) Work Split & CEVA-XC DMEM Map *(PASSED `2026-12-19`)*
+- **Live silicon clock & hardware audit (`open_ofdm_view load-s2` + `d03_cp_clk` on Goggles 3):**
+  - **AP DWT clock:** **`416.06 MHz`** (Cortex-M7, FPv5-SP hard-float, WB-WA L1 D-Cache on `0x73310000` 64 KiB).
+  - **CP DWT clock:** **`416.13 MHz`** (identical 416.0 MHz Cortex-M7 — *not* 624 MHz as previously estimated; FPv5-SP enabled in `s2_crt0.h`, **`440 KiB` ITCM** @ `0x70000000`, **`440 KiB` DTCM** @ `0x70200000`, supports identical WB-WA L1 D-Cache on `0x73310000`).
+  - **100% idle during streaming:** Under `load-s2`, CP sits idle polling `cm7_delay_cycles(4000)`; under `--l1c-lite`, `start_s2_lite()` leaves CP in reset (staging `cp_ofdm.bin` at `0x70000000` is a single `stage_ram_bin()` call, and `cp_ofdm` can check `s2_amt_lite_active()` to skip stock L1C IPC).
+- **Decision (O4-style 4-processor work split — triggered by D0.1's AP bottleneck finding):**
+  - Phase C 2-ant AP already consumes `741–866 µs` steady (`1,082 µs` on weight-rebuild chunks, ~`330 µs`/rebuild). Adding 4-ant comb accumulation (`+120–180 µs`) and 4-ant weight synthesis (`~660 µs`/rebuild) on AP alone would reach **`~1,200–1,450 µs` (`> 1,251.6 µs` RT budget)**.
+  - **Adopted split (zero-lock, single-writer cache ownership across 4 cores):**
+    - **L1C (`l1c_ofdm.bin`):** RFIC0+1 (`ANT0..3`), FEM, ADCs `0..3`, 27 MS/s RXDFE 4×8-bit ring (`216 MB/s`), atomic NCO & gain latches.
+    - **CEVA-XC DSP (`dsp_rpc.bin`, 780 MHz):** `DDMA_IN(33.8 KiB)` → `UNPACK_4ANT` → `2× NCO_MIX_2ANT` → `2× FFT1024_2ANT` → `4× GATHER(GPRE)` → `MRC4_COMBINE` → `GATHER(GPST)` → `ROT_SLICE` → `DDMA_OUT` (**`~850–890 µs` / 32 syms, `68–71%` RT**, `~360–400 µs` headroom).
+    - **AP (`ap_ofdm.bin`, 416 MHz M7):** RXDMA ring pacing, DSP `OP_EXEC_BATCH` kick, fast continual-pilot tracking (`24` pilots × 4 ants → `c, g, good, slip`), antenna-count-independent `prep_slice_dg` (`68` bins), 4-chain AGC + NCO loop, USB 3.0 TX (`12.27 MB/s`) (**`~540–580 µs` / 32 syms, `43–46%` RT**, `~670 µs` headroom).
+    - **CP (`cp_ofdm.bin`, 416 MHz M7, FPv5-SP + D-Cache):** Dedicated async 4-ant channel estimator & MRC weight engine — reads `GPRE(b)` (read-only cache invalidate), accumulates `sq[4][32][28]` + `sx[3][32][28]` + `noise[4]` (`~80–110 µs` / 32 syms), runs 4-ant channel estimation + clipping-aware MRC synthesis into double-buffered `W_BUF[0..1]` (`16 KiB` WB-WA, `dcache_clean`, **`~620–660 µs`/rebuild**, `~55%` CP load at 32-sym refresh, **zero AP/DSP stall**), and publishes atomic `(w_gen, w_slot)` in uncached CP DTCM (`0x70200100`).
+- **Validated 4-Antenna Double-Buffered Memory Maps (zero overlap, 64 B / 4 KiB aligned):**
+  - **CEVA-XC DMEM (`0x20000..0x7EFFF` = `380 KiB` usable; FFT tables end at `0x1C440`, `SP=0x7EFFC`):**
+    - `0x20000..0x23FFF` (`16 KiB`): `W0..W3` | `0x24000..0x25FFF` (`8 KiB`): `ROTSCR` | `0x26000..0x29FFF` (`16 KiB`): shared `FFT2ANT_SCR`
+    - `0x2A000..0x2BFFF` (`8 KiB`): `GTBLS` (`2 KiB`) + `BATCH` (`2 KiB`, up to 64 cmds) + params (`4 KiB`) | `0x2C000..0x2DFFF` (`8 KiB`): `SLIP_RAMP[0..1]`
+    - `0x2E000..0x31FFF` (`16 KiB`): 1-sym `UNPACK_PAIR01` (`8 KiB`) + `UNPACK_PAIR23` (`8 KiB`) | `0x32000..0x3BFFF` (`40 KiB`): shared `RAW` (`33,792 B` 4×8-bit)
+    - `0x3C000..0x4BFFF` (`64 KiB`): `Y_BOOT` (4 syms × 4 ants for cold-start; steady-state consumes per-sym into `BANK_Z`)
+    - `0x4C000..0x53FFF` (`32 KiB`): **Bank 0** (`Z=16K, GPRE=10K, GPST=2K, NIB=2K`) | `0x54000..0x5BFFF` (`32 KiB`): **Bank 1** (`32 KiB`)
+    - `0x5C000..0x7EFFF`: **`140 KiB` FREE** (`240 KiB` used / `380 KiB` usable).
+  - **SHARERAM WB-WA cacheable window (`0x73310000..0x7331FFFF`, `64 KiB` shared by AP + CP):** `GPRE[0..1]` (`20 KiB`) + `GPST[0..1]` (`4 KiB`) + `NIB[0..1]` (`4 KiB`) + `W_BUF[0..1]` (`32 KiB`) = **`60 KiB <= 64 KiB`** (strict single-writer per buffer, zero cache ping-pong).
 
-#### D0.4 — Comb-Pilot Viterbi Sign Unwrapping (`unwrap_pilots`) & Gap Guard (`MOVE_MAX`) Evaluation
-- **Unknown:** `fpvdangy`'s 2-state Viterbi comb-pilot unwrapper and `MOVE_MAX = 6.0` timing-jump rejection fixed real-world multipath notch 180° flips and post-gap lock-offs on its host decoder. Does Phase C (`hook/s2/s2_ofdm_demod.h`) show measurable EVM / stretch improvement from adopting them?
-- **Experiment:** Replay multipath/fade OTA captures through Phase C offline/replay with and without Viterbi comb unwrapping and `MOVE_MAX` gating; compare EVM, `snow_tile`, and relock latency.
-- **Exit gate:** Document the measured delta and decide whether to include Viterbi comb unwrapping in Stage D1's 4-ant weight estimator.
+#### D0.4 — Comb-Pilot Viterbi Sign Unwrapping (`unwrap_pilots`) & Gap Guard (`MOVE_MAX`) Evaluation *(PASSED `2026-12-19` — ADOPT BOTH)*
+- **A/B benchmark (`scratch/d04_viterbi_eval.cpp` against real `hook/s2/s2_ofdm_demod.h`):**
+  1. **2-state Viterbi `unwrap_pilots` + `mean_turn` (anchored to `pref[a] * OFDM_PILOT_SIGNS` — zero extra per-symbol accumulation!) vs Phase C greedy chain (`+ XSIGN`):**
+     - **Real Goggles 3 OTA (`ota_r8_2ant.iq`, 2,066 syms, closed-loop CFO):**
+       - 1-ant: EVM **`-15.02 → -16.53 dB` (`-1.50 dB`)**, `badEVM 63 → 36`, `osd 1/1 → 2/0`.
+       - 2-ant: EVM **`-15.26 → -16.14 dB` (`-0.89 dB`, per-ant Viterbi)** / `-15.66 dB` (`-0.41 dB`, joint XS+Viterbi), `badEVM 33 → 27`, `osd 1/0 → 2/0`.
+     - **Real Goggles 3 OTA (`ota_r8_2ant_lin.iq`, 2,066 syms, closed-loop CFO):**
+       - 1-ant: EVM **`-17.02 → -17.36 dB` (`-0.34 dB`)**, `badEVM 31 → 20`, `osd 2/1 → 4/0`.
+       - 2-ant: EVM **`-15.24 → -15.48 dB` (per-ant) / `-16.16 dB` (`-0.92 dB`, joint XS+Viterbi)**, decoded frames **`2 → 3`**.
+     - **Controlled multipath notch suite (`test/ofdm_tx.h`, ground-truth 16-QAM NER):**
+       - `1ant_notch_-18dB_d3`: **`-2.87 dB` EVM** | `1ant_3ray_deep_d2_d7`: **`-2.12 dB` EVM, `-4.00%` NER** (`14.42% → 10.42%`).
+       - `2ant_indep_notch_-26dB`: **`-2.26 dB` EVM, `-1.65%` NER** | **`2ant_shared_notch_-26dB`**: **`-2.40 dB` EVM, `-18.48%` NER** (`32.87% → 14.39%` — eliminates post-notch 180° half-band flips!).
+  2. **Post-gap timing-jump guard (`MOVE_MAX = 6.0` samples coupled with CP re-anchor):**
+     - Synthetic `gap = +10 samps`: Base accepted `good = 1517/1518` at the stale `+10`-sample offset (`+9.2 dB` EVM loss, `-27.6 → -18.4 dB`).
+     - Real OTA `ota_r8_2ant.iq` `gap = +10 samps`: Base degraded to `EVM = -14.46 dB, osd = 0/1`; **`MOVE_MAX = 6.0` + CP re-anchor** recovered in 1 re-anchor to **`EVM = -15.37 dB` (`-0.91 dB`), `osd = 2/0`**.
+- **Decision:** Adopt **both** in Stage D1 on CP (`< 15 µs/ant`, `< 60 µs` total for 4 ants, zero extra `sx` ring needed for per-ant Viterbi, or optional joint XS+Viterbi with amplitude-weighted anchor) and gate `good` with `MOVE_MAX = 6.0` feeding `s2_auto_fe.h`'s CP re-anchor.
 
-#### D0.5 — Systematic Mapping of RXDFE Descriptor (`k_desc_template[0..39]`) & Factory Cal (`rf_nvram.bin`)
-- **Rationale:** Discovering that `d[39]`'s low byte is actually the hardware dump-mux / 8-bit vs 16-bit packing control (`0x30/0x34/0x38/0x3c` vs `0x31/0x39`) proved that the remaining ~34 opaque words in `hook/l1c/rxdfe.c` (`k_desc_template[0..39]`) hold first-class hardware levers, not low-priority boilerplate.
-- **Scope:** Map the remaining RXDFE descriptor words—specifically pre-`int8` digital scaling/right-shift (critical for `int8` SQNR and clipping margin), IQMC & 4-tap fractional-delay filter taps, digital AGC/clipper/notch controls, and native per-lane 16-bit output DMA fields—alongside `rf_nvram.bin` (`0x73002800`: factory XO `reference_trim` and per-chain/per-frequency RX gain trims).
-- **Exit gate:** Documented field map for `k_desc_template[0..39]` and `rf_nvram.bin` offsets ready to feed directly into Stage D1 (`int8` scaling/alignment) and Stage E2 (`l1c_ofdm.bin` calibration & FEM LNA bypass).
+#### D0.5 — Systematic Mapping of RXDFE Descriptor (`k_desc_template[0..39]`) & Factory Cal (`rf_nvram.bin` / `amt.bin`) *(PASSED `2026-12-19`)*
+- **Verified from live decrypted stock L1C ITCM (`0x71014800..0x71018800`) + SHARERAM (`0x73018000..0x73068980`) + `/cali/sdr/nvram/{rf_nvram.bin,amt.bin}` vs `/vendor/` defaults:**
+  1. **Complete `k_desc_template[0..39]` RXDFE descriptor field map (`hook/l1c/rxdfe.c`):**
+     - **`d[0..5]` (`+0x00..+0x14`):** 3× OFDM symbol-window segment pairs (`d[0]=0x0140e090`: `cp0[12:0]=144`, `fft[16:13]=7 (2048)`, `cp1[29:17]=160`; `d[1]=0x100e0000`: `n_syms[25:16]=14`, `en[31:28]=1`).
+     - **`d[6]` (`+0x18`, `0x2ab79f89`):** Pipeline bypass/control — `bits[12:6]=0b1111110` & `bit 13=0` (half-band decimator bypass mask, ÷4 active), `bit 19=0` (NCO active), **`bits[21:20]=3` (HW IQMC/delay bypass — clear in E2 to enable `d[10..13]`!)**, `bit 22=0` (ChFIR control).
+     - **`d[7]` (`+0x1c`, `0xe146900c`):** Pipeline stage right-shifts & HW DCOC — `sh0[15:12]=max(0, 9-gsh)` (`9`), `sh1[19:16]=6`, `sh2[23:20]=4`, `sh3[27:24]=1`, `dcoc_en[31:28]=0xe`, `bits[3:2]=0xc` (enable/bypass).
+     - **`d[8..9]` (`+0x20..+0x24`, `0xc013c410, 0xf0000000`):** Capture window length (`len[19:0]=246,800` ticks, `n_rep[29:20]=1`) & DCOC/AGC `log2` window (`bits[31:28]=15`).
+     - **`d[10..13]` (`+0x28..+0x34`, `0x01ff0000, 0x00000000, 0x0000b504, 0x80000800`):** **HW IQMC & 4-tap fractional-delay FIR** — `d[10]`=`tap2[25:16]=0x1ff` / `tap3[9:0]=0`; `d[11]`=`tap1[25:16]=0` / `tap0[9:0]=0`; `d[12]`=`iqmc_shift[2:0]=4` | `sqrt2_scale[15:5]=0x5a8 (1448)` | `phase_skew[29:16]=0`; `d[13]`=`q_gain[13:0]=0x0800` | `dc_cross[27:16]=0` | `en[31]=1`.
+     - **`d[17..24]` (`+0x44..+0x60`):** **Digital AGC, Q10 Digital Gain & Pre-`int8` Right-Shift** — `d[17]` (`0x00117001`): `agc_en[0]=1, sh[14:11]=14, div[16:15]=2, win[31:17]=8`; `d[18]` (`0x00800000`): `agc_ref[23:0]`; **`d[19..22]`** (`0x04000000 / 0x04000400`): Q10 digital gain multipliers (`0x0400 >> gsh = 1.0`); **`d[24]`** (`0x88080800`): output right-shifts `shA[27:24] / shB[19:16] / shC[11:8] = max(0, 8-gsh)` (directly tunes pre-`int8` SQNR/headroom!).
+     - **`d[25]` (`+0x64`, `0x3a000000`):** Digital clipper/limiter (`bit 31=enable` [0=OFF], `bits[29:27]=7`, `thr[26:0]=0x02000000`).
+     - **`d[26..28]` (`+0x68..+0x70`):** 3× programmable digital spur notch filters (`bits[11:0]=coeffA`, `bits[15:12]=bw`, `bits[27:16]=coeffB`, `bit 30=enable` [all 0=OFF]).
+     - **`d[29..30]` (`+0x74..+0x78`):** 32-bit signed NCO step & initial phase.
+     - **`d[32..35]` (`+0x80..+0x8c`):** Fractional resampler step (`d[32]=0x2497b425` @ `27.000 MS/s`), resampler output log2 shift (`d[33]=0x8d100000`, `bits[27:24]=13`), decimation/pack factor (`d[35]=0x0000000f`: `n[5:0]=15`, `chfir_mode[13:11]=0`).
+     - **`d[37..38]` (`+0x94..+0x98`):** DMA/FIFO burst thresholds (`0x13001d0b, 0x00010136`).
+     - **`d[39]` (`+0x9c`, `0x78000000 | ...`):** Confirmed bit-for-bit against `0x710159c0`: `seq[15:8]`, `dump_en[5]`, `tap[4]` (`1`=post-ChFIR), `slot/lane[3:2]`, `width16[1:0]` (`1`=16-bit for `<=2` ants, `0`=4×8-bit for `3–4` ants — confirming 64-bit dump DMA natively supports max 2×16-bit or 4×8-bit per cycle).
+  2. **Factory calibration (`rf_nvram.bin` @ `0x73002800` & `amt.bin` @ `0x73005000`):**
+     - **`rf_nvram.bin` (`10,336 B`, `0x50`-byte `SDRH` header → `0x73002800`):** Contains ONLY three non-zero blocks: (a) per-band/per-antenna RX offset `0x7300280c + band*8 + ant` (`int8_t`, Band 4 @ `0x7300282c` = **`[+8, +8, +14, +14]`** on this unit — explaining the RFIC0 vs RFIC1 analog gain offset!), (b) static RFIC RX gain LUTs `0x73002b54..0x73003c14` (Band 4 @ `0x73002e34`, 44 steps `0x16..0x80`), and (c) 16-bit CRC at `+0x27fe`.
+     - **`amt.bin` (`428,128 B`, `0x50`-byte `SDRH` header → `0x73005000`):** Holds Band 4 gain step size (`0x7300507c = 0x14 = 2.0 dB`), factory cal temperature (`0x7300509c..0x730050ea`), and per-unit, per-antenna, per-frequency **RX gain flatness trims (`int8_t`, `-6..+4` dB steps at `+0x280`, `+0x600`, `+0x870`)** indexed in `l1c_sram.bin @ 0x73035996` (with separate LNA-high vs LNA-bypass offsets!).
+     - **XO `reference_trim`:** Stock L1C (`0x7301a4e8 → 0x7301a38c`) passes `reference_trim = 0` directly (`10,000,000 Hz` nominal); Sparrow2's TCXO is already within `±2 ppm` (`+11.2 kHz` at `5917 MHz` in D0.2), so `reference_trim = 0` is stock-accurate (and still field-trimmable via `mailbox.reference_trim` if any unit exhibits larger XO drift).
 
 ---
 
 ### Stage D1 — 4-Antenna Per-Subcarrier CEVA-XC MRC Implementation
 
 1. **CEVA-XC VLIW 4-Antenna Kernels (`dsp/`):**
-   - Add 4-antenna ingest/unpack kernel (`OP_OFDM_UNPACK_4ANT` / fused 8-bit→16-bit shift if D0.2 selects 8-bit/ant; or dual-pair DDMA if 16-bit/ant).
-   - Run `2× OP_OFDM_FFT1024_2ANT` + `2× OP_OFDM_NCO_MIX_2ANT` (identical phasors across all 4 chains, `0°` inter-antenna skew).
-   - Add `OP_OFDM_MRC4_COMBINE`: fused 4-antenna per-subcarrier Q15 MRC (`Z[k] = sat16(sum_{a=0..3} Y_a[k] * conj(W_a[k]) >> 15)`) in `~750–800 pkts` (`~1.0–1.3 µs/sym`) with zero intermediate buffers, plus 4-ant pilot gather and existing `OP_OFDM_ROT_SLICE`.
+   - Add `OP_OFDM_UNPACK_4ANT`: fused 4×8-bit (`{I0,Q0,I1,Q1,I2,Q2,I3,Q3}`) → dual 16-bit interleaved pair (`PAIR01` + `PAIR23`) unpack + programmable shift, feeding the validated `240 KiB` double-buffered DMEM map (`140 KiB` free).
+   - Run `2× OP_OFDM_NCO_MIX_2ANT` + `2× OP_OFDM_FFT1024_2ANT` (identical phasors across all 4 chains, `0`-sample inter-antenna skew verified in D0.2).
+   - Add `OP_OFDM_MRC4_COMBINE`: fused 4-antenna per-subcarrier Q15 MRC (`Z[k] = sat16(sum_{a=0..3} Y_a[k] * conj(W_a[k]) >> 15)`) in `~750–800 pkts` (`~1.0–1.3 µs/sym`) with zero intermediate buffers, plus `4× OP_OFDM_GATHER` (`GPRE`), `OP_OFDM_GATHER` (`GPST`), and existing `OP_OFDM_ROT_SLICE`.
    - Verify all kernels bit-for-bit in `dsp/ceva_sim.py` (`strict_timing=True`) and `open_ofdm_view dsp-test`, and keep `python3 dsp/build_dsp.py --check` passing.
-2. **AP (+ DSP/CP offload per D0.3) 4-Antenna Tracking, AGC & Clipping Guard (`hook/ap_ofdm.c`, `hook/s2/`):**
-   - Extend `s2_ofdm_demod.h` for 4-chain comb-pilot channel estimation and per-subcarrier MRC weights (plus `unwrap_pilots` / `MOVE_MAX` if validated in D0.4).
-   - Add **per-antenna clipping exclusion with hysteresis** (adapted from `fpvdangy`'s `ap_mrc4.h`: exclude a chain at `>= 50%` clipping when another chain has `>= 1/64` power, re-admit `< 25%`) so a single saturated close-range chain cannot corrupt the 4-ant MRC sum.
+2. **AP + CP 4-Core Split (`hook/ap_ofdm.c`, `hook/cp_ofdm.c`, `hook/s2/`, `view/load.c`):**
+   - Stage `cp_ofdm.bin` at `0x70000000` in `start_s2_lite()` as well as `start_s2()`; enable CP WB-WA L1 D-Cache on `0x73310000` (64 KiB) and skip stock L1C IPC when `s2_amt_lite_active()`.
+   - Run async 4-antenna comb-pilot accumulation (`sq[4][32][28]`, `noise[4]`), 2-state Viterbi `unwrap_pilots` + `mean_turn` (anchored to `pref[a] * OFDM_PILOT_SIGNS`, validated in D0.4), and double-buffered `W_BUF[0..1]` (`16 KiB`) synthesis on **CP** (zero-lock atomic `(w_gen, w_slot)` handshake in uncached CP DTCM `0x70200100`).
+   - Keep RXDMA ring pacing, DSP `OP_EXEC_BATCH` kick, 4-ant continual-pilot tracking + `MOVE_MAX = 6.0` gap guard (coupled to `s2_auto_fe.h` CP re-anchor), `prep_slice_dg`, 4-chain AGC + **per-antenna clipping exclusion with hysteresis** (exclude `>= 50%` clipping when another chain has `>= 1/64` power, re-admit `< 25%`), and USB 3.0 TX on **AP**.
+   - Tune RXDFE `d[24]`/`d[7]` pre-`int8` right-shift (mapped in D0.5) if needed to hold target `24–32` LSB RMS in 8-bit mode (`0%` clipping).
    - Extend `s2_ofdm_telem` and `view/s2_radio.c` / `test/ofdm_live_eval.py` with 4-chain RMS/peak/gain/excluded-mask telemetry for a 4-bar HUD.
 3. **Stage D1 Exit Gate:**
    - Zero-VTX 4-ant silicon loopback passes `test/ofdm_replay_eval.py` with `0` dropped frames and bit-exact EVM match vs float reference.
@@ -156,12 +200,11 @@ All RF/OFDM demodulation runs strictly on Sparrow2 (`ap_ofdm` + `cp_ofdm`/`l1c_o
 
 ## 3. Phase E — Standalone `l1c_ofdm.bin` Convergence, RF Calibration, Front-End Hardening & Release
 
-### E1 — Standalone 4-Antenna `l1c_ofdm.bin` Bring-Up & Default Promotion
-- Extend `hook/l1c_ofdm.c` + `hook/l1c/{rfic.c,rxdfe.c}` (`--l1c-lite`) to all 4 chains (`ANT0..3`, `0x0f`: RFIC Port 0 + Port 1, FEM `0xd8`/`0x03`, ADCs `0..3`, RXDFE lanes `0..3`) at native `27.000 MS/s` (plus `17.000 MS/s` narrowband), eliminating stock `l1c.img` ~16 s `mod=0x250` halts and removing the stock L1C runtime dependency.
-- Promote `l1c_ofdm.bin` to default once 60+ s live 4-ant OTA passes.
+### E1 — Standalone 4-Antenna `l1c_ofdm.bin` Convergence & Default Promotion
+- Core 4-antenna (`0x0f`, `ANT0..3`) `27.000 MS/s` 4×8-bit bring-up in `hook/l1c_ofdm.c` + `hook/l1c/{rfic.c,rxdfe.c}` is **done and live-verified on VTX (D0.2)**; add `17.000 MS/s` narrowband support and promote `l1c_ofdm.bin` to default once 60+ s live 4-ant OTA passes (eliminating stock `l1c.img` ~16 s `mod=0x250` halts and the stock L1C runtime dependency).
 
 ### E2 — RF Calibration & Front-End Hardening (Real Hardware & Cross-Unit Fixes)
-- **Full RXDFE descriptor (`k_desc_template[0..39]`) & factory `rf_nvram.bin` (`0x73002800`) integration (from D0.5):** Replace opaque snapshot constants in `hook/l1c/rxdfe.c` with named fields (including pre-`int8` digital scaling/shift, IQMC/delay taps, digital clippers/notches, and native per-lane 16-bit RXDMA fallback), and load factory XO/crystal `reference_trim` (eliminating ±30–80 kHz unit-to-unit LO offset at 5.8 GHz) plus per-antenna/per-frequency RX gain flatness offsets across 5.47–5.97 GHz.
+- **Full RXDFE descriptor (`k_desc_template[0..39]`) & factory `rf_nvram.bin` (`0x73002800`) / `amt.bin` (`0x73005000`) integration (from D0.5):** Replace opaque snapshot constants in `hook/l1c/rxdfe.c` with named fields (`d[6]` IQMC bypass, `d[7]`/`d[17..24]` digital gain & pre-`int8` shifts, `d[10..13]` IQMC/delay taps, `d[25]` digital clipper, `d[26..28]` 3× spur notches), and load per-band/per-antenna RX offsets from `rf_nvram.bin` (`0x7300282c`, `[+8,+8,+14,+14]`) plus per-unit/per-frequency RX gain flatness trims (LNA-high & LNA-bypass) from `amt.bin` (`+0x280/+0x600/+0x870`) across 5.47–5.97 GHz. *(Note: D0.5 verified stock L1C uses `reference_trim = 0` on Sparrow2's ±2 ppm TCXO; keep `mailbox.reference_trim` available for field trim if needed.)*
 - **External 5.8 GHz FEM LNA bypass (`0x5200c818` bits `0x14`):** Switch external FEMs into LNA bypass per chain when AGC hits the `-15 dB` RFIC gain floor with high RMS/clipping — directly fixing close-range VTX saturation/video dropouts while preserving weak-signal noise figure.
 - **Per-port RFIC RC calibration (`MEASURE_RC`):** Replace the hardcoded `reference_trim=0, rc_code=16` placeholder in `view/s2_radio.c` with live `s2_amt_lite_measure_rc(0)` and `s2_amt_lite_measure_rc(1)` (storing independent `rc_code` per RFIC port in `s2_amt_lite_mailbox`) so each chip's 33 MHz analog LPF cutoff is accurately trimmed.
 - **Analog RFIC DCOC (pre-ADC DC offset trim):** Map and run per-chain RFIC TIA/mixer analog DC offset calibration (replacing static defaults in `rfic_cold_init`) so high-gain analog DC offset does not eat ADC / `int8` headroom or drive LO/DC spurs before digital RXDFE DCOC runs.

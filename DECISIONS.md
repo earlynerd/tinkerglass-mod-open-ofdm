@@ -10,3 +10,17 @@ When a decision is reversed or superseded, append a new entry rather than rewrit
 - **Why:** Stock Sparrow2 RX IQMC calibration uses an internal TX→RX loopback. Keeping TX off-limits for over-the-air use while allowing gated internal loopback/self-calibration preserves safety without blocking hardware calibration paths if needed later.
 - **Supersedes:** (initial) prior "strictly receive-only / TX forbidden" scope boundary
 - **Affects:** `PLAN.md`, `README.md`, `hook/s2/s2_hw.h` (`s2_addr_is_tx_forbidden`, kept active while TX is unused), `hook/s2/s2_l1c_amt.h`, `hook/l1c/`
+
+## 2026-12-19 — 4-antenna Sparrow2 4-core work split (L1C + CEVA-XC + AP + 416 MHz CP)
+
+- **Decision:** Split 4-antenna OpenOFDM PHY across all four Sparrow2 processors (mirroring stock O4): L1C (`l1c_ofdm.bin`) owns RFIC0+1 and native 27 MS/s 4×8-bit RXDFE capture; CEVA-XC DSP owns 4-ant unpack/NCO/FFT/MRC4/rot-slice; AP (416 MHz M7) owns RXDMA pacing, continual-pilot tracking, post-MRC slicing prep, 4-chain AGC/clip exclusion, and USB 3.0; CP (416 MHz M7, FPv5-SP + WB-WA D-Cache on `0x73310000`) runs async 4-ant comb-pilot accumulation, 2-state Viterbi `unwrap_pilots`, and double-buffered `W_BUF[0..1]` MRC weight synthesis under both stock L1C and `--l1c-lite`.
+- **Why:** Live D0.1/D0.3 profiling proved CEVA-XC VLIW DSP (`530–563 µs` 2-ant; `~850–890 µs` 4-ant) has ample headroom while AP (`741–866 µs` steady, `1,082 µs` on rebuilds) would exceed the `1,251.6 µs` RT budget if 4-ant weight estimation stayed on AP; CP is an identical 416 MHz hard-float M7 sitting idle.
+- **Supersedes:** (initial) AP-only Phase C tracking/weight architecture
+- **Affects:** `PLAN.md`, `hook/ap_ofdm.c`, `hook/cp_ofdm.c`, `hook/s2/s2_ofdm_demod.h`, `hook/s2/s2_cm7.h`, `view/load.c`, `dsp/`
+
+## 2026-12-19 — Native 27 MS/s 4×8-bit RXDFE capture + Viterbi `unwrap_pilots` & `MOVE_MAX = 6.0`
+
+- **Decision:** Use native 4×8-bit packed RXDFE output (`d[39]` low byte `0x30/0x34/0x38/0x3c`, `216 MB/s`, `0`-sample inter-RFIC skew) directly in standalone `l1c_ofdm.bin`, and adopt `fpvdangy`'s 2-state Viterbi `unwrap_pilots` (anchored to `pref[a] * OFDM_PILOT_SIGNS`) plus `MOVE_MAX = 6.0` timing-jump rejection coupled to `s2_auto_fe.h`'s CP re-anchor.
+- **Why:** D0.5 confirmed the 64-bit RXDFE dump DMA natively caps 16-bit mode at 2 lanes and packs 3–4 lanes as 4×8-bit (`<= +0.37 dB` EVM delta at 24–32 LSB RMS in D0.2); D0.4 measured `-0.89` to `-1.50 dB` real-OTA EVM gain and `-18.48%` shared-notch NER reduction from Viterbi unwrapping, plus `-0.91 dB` / OSD recovery on `+10`-sample post-gap jumps with `MOVE_MAX = 6.0`.
+- **Supersedes:** (initial) Phase C greedy comb-pilot sign chain and coherence-only `good` gate
+- **Affects:** `PLAN.md`, `hook/l1c/rxdfe.c`, `hook/s2/s2_ofdm_demod.h`, `hook/s2/s2_auto_fe.h`, `dsp/`
