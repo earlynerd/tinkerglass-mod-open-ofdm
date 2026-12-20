@@ -12,7 +12,7 @@
 
 #define BAND4_LO_MIN_KHZ 5470500u
 #define BAND4_LO_MAX_KHZ 5969500u
-#define BAND4_RX_MASK 0x0cu
+#define BAND4_RX_MASK 0x0fu
 #define ADC_CLOCK_HZ 247000000u
 #define RXDFE_RESAMPLER_STEP 0x2497b425u /* 27 MSPS from the 247 MHz, /8 path */
 #define PLL_FRAC_ONE (1u << 21)

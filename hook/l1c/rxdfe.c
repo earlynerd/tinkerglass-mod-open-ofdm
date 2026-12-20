@@ -5,8 +5,9 @@
 #include "rxdfe.h"
 
 #define RXDFE_GLOB_BASE   0x52040000u
-#define RXDFE_LANE2_BASE  0x52043000u
-#define RXDFE_LANE3_BASE  0x52044000u
+#define RXDFE_LANE0_BASE  0x52041000u
+#define RXDFE_LANE_STRIDE 0x00001000u
+#define RXDFE_NUM_LANES   4u
 #define MDM_TMR_BASE      0x52000000u
 #define MDM_SEQ0_CTRL     0x52000800u
 #define MDM_SEQ0_RAM      0x5200d000u
@@ -26,15 +27,15 @@
 #define IQ_RING_LEN       0x00080000u          /* 512 KiB circular I/Q ring */
 
 __attribute__((aligned(64)))
-static uint32_t g_desc_ring[2][DESC_RING_SLOTS][DESC_WORDS];
+static uint32_t g_desc_ring[RXDFE_NUM_LANES][DESC_RING_SLOTS][DESC_WORDS];
 
 __attribute__((aligned(64)))
-static uint32_t g_stat_ring[2][STAT_RING_SLOTS][STAT_WORDS];
+static uint32_t g_stat_ring[RXDFE_NUM_LANES][STAT_RING_SLOTS][STAT_WORDS];
 
 static uint32_t g_active_mask = 0u;
 static uint32_t g_resamp_step;
-static uint32_t g_submitted[2] = { 0u, 0u };
-static uint32_t g_seq[2] = { 0u, 0u };
+static uint32_t g_submitted[RXDFE_NUM_LANES] = { 0u, 0u, 0u, 0u };
+static uint32_t g_seq[RXDFE_NUM_LANES] = { 0u, 0u, 0u, 0u };
 
 static const uint32_t k_desc_template[DESC_WORDS] = {
     0x0140e090u, 0x100e0000u, 0x00000000u, 0x00000000u,
@@ -49,46 +50,64 @@ static const uint32_t k_desc_template[DESC_WORDS] = {
     0x00000000u, 0x13001d0bu, 0x00010136u, 0x78000000u,
 };
 
-static uint32_t lane_base(unsigned idx)
+static uint32_t lane_base(unsigned lane)
 {
-    return (idx == 0u) ? RXDFE_LANE2_BASE : RXDFE_LANE3_BASE;
+    return RXDFE_LANE0_BASE + lane * RXDFE_LANE_STRIDE;
 }
 
-static void fill_slot(unsigned idx, uint32_t slot, uint32_t nco_step, uint32_t resamp_step)
+static uint32_t lane_dump_tag(unsigned lane, uint32_t ant_mask)
 {
-    uint32_t *d = g_desc_ring[idx][slot];
+    uint32_t n_active = 0u;
+    uint32_t slot = 0u;
+    for (unsigned i = 0u; i < RXDFE_NUM_LANES; i++) {
+        if (ant_mask & (1u << i)) {
+            if (i == lane) slot = n_active;
+            n_active++;
+        }
+    }
+    if (n_active <= 2u) {
+        /* 1- or 2-antenna 16-bit mode: post-ChFIR tap (0x30), bit0=1 (16-bit), bit3=word slot */
+        return 0x78000031u + (slot * 8u);
+    }
+    /* 3- or 4-antenna 8-bit packed mode: post-ChFIR tap (0x30), bit0=0 (8-bit), bits[3:2]=lane */
+    return 0x78000030u + (lane * 4u);
+}
+
+static void fill_slot(unsigned lane, uint32_t slot, uint32_t nco_step, uint32_t resamp_step)
+{
+    uint32_t *d = g_desc_ring[lane][slot];
     for (unsigned i = 0u; i < DESC_WORDS; i++) {
         d[i] = k_desc_template[i];
     }
     d[29] = nco_step;
     d[32] = resamp_step;
-    uint32_t tag = (idx == 0u) ? 0x78000031u : 0x78000039u;
-    d[39] = tag | ((g_seq[idx] & 0xffu) << 8);
-    g_seq[idx]++;
-    if (g_seq[idx] >= 255u) g_seq[idx] = 0u;
+    uint32_t tag = lane_dump_tag(lane, g_active_mask);
+    d[39] = tag | ((g_seq[lane] & 0xffu) << 8);
+    g_seq[lane]++;
+    if (g_seq[lane] >= 255u) g_seq[lane] = 0u;
 }
 
-static void init_lane(unsigned idx, uint32_t hw_lane, uint32_t nco_step, uint32_t resamp_step)
+static void init_lane(unsigned lane, uint32_t nco_step, uint32_t resamp_step)
 {
-    uint32_t rst_bit = 1u << (hw_lane + 1u);
+    uint32_t rst_bit = 1u << (lane + 1u);
     S2_REG32(MDM_RST_BASE + 0xf0u) = rst_bit;
     S2_REG32(MDM_RST_BASE + 0xf4u) = rst_bit;
     S2_REG32(MDM_RST_BASE + 0xe4u) = 0x1bffu;
 
     for (unsigned i = 0u; i < STAT_RING_SLOTS * STAT_WORDS; i++) {
-        ((uint32_t *)g_stat_ring[idx])[i] = 0u;
+        ((uint32_t *)g_stat_ring[lane])[i] = 0u;
     }
-    g_seq[idx] = 0u;
+    g_seq[lane] = 0u;
     for (uint32_t s = 0u; s < DESC_RING_SLOTS; s++) {
-        fill_slot(idx, s, nco_step, resamp_step);
+        fill_slot(lane, s, nco_step, resamp_step);
     }
 
-    uint32_t base = lane_base(idx);
+    uint32_t base = lane_base(lane);
     for (uint32_t off = 0x800u; off < 0xa00u; off += 4u) {
         S2_REG32(base + off) = 0u;
     }
-    uint32_t desc_global = (uint32_t)(uintptr_t)g_desc_ring[idx] + DTCM_TO_GLOBAL;
-    uint32_t stat_global = (uint32_t)(uintptr_t)g_stat_ring[idx] + DTCM_TO_GLOBAL;
+    uint32_t desc_global = (uint32_t)(uintptr_t)g_desc_ring[lane] + DTCM_TO_GLOBAL;
+    uint32_t stat_global = (uint32_t)(uintptr_t)g_stat_ring[lane] + DTCM_TO_GLOBAL;
 
     S2_REG32(base + 0xa4u) = desc_global;
     S2_REG32(base + 0xa8u) = DESC_RING_SLOTS;
@@ -99,7 +118,7 @@ static void init_lane(unsigned idx, uint32_t hw_lane, uint32_t nco_step, uint32_
     S2_REG32(base + 0xbcu) = 0u;
     S2_REG32(base + 0xc0u) = 0u;
     S2_REG32(base + 0xc4u) = 0u;
-    g_submitted[idx] = 0u;
+    g_submitted[lane] = 0u;
     cm7_dsb();
     cm7_isb();
 }
@@ -174,18 +193,28 @@ static void fire_rxdfe_sequencer(uint32_t ant_mask)
     S2_REG32(MDM_CLK_BASE + 0x04u) &= ~1u;
 
     /* Program continuous RX-ON / RXDFE-START timed-event microcode (omits 1 ms shutoff).
-     * Includes live-verified stock Band 4 RX-only FEM GPIO commands (0x5200e044..0x5200e04c):
-     * 0x2101, 0x2102, 0x2948 (cleared by 0x2900 in s2_amt_lite_rxdfe_stop). */
-    static const uint32_t k_seq_on[14] = {
-        0x00000001u, 0x21010001u, 0x21020001u, 0x29480001u,
+     * Includes live-verified stock Band 4 RX-only FEM GPIO commands (0x5200e044..0x5200e050):
+     *   - 2-ant (ANT2+3): 0x2101, 0x2948
+     *   - 4-ant (ANT0..3): 0x2103, 0x29d8 (cleared by 0x2900 in s2_amt_lite_rxdfe_stop). */
+    uint32_t fem_b1 = 0u;
+    uint32_t fem_b2 = 0u;
+    if (ant_mask & 0x01u) fem_b1 |= 0x10u;
+    if (ant_mask & 0x02u) fem_b1 |= 0x80u;
+    if (ant_mask & 0x04u) fem_b1 |= 0x08u;
+    if (ant_mask & 0x08u) fem_b1 |= 0x40u;
+    if (ant_mask & 0x03u) fem_b2 |= 0x02u;
+    if (ant_mask & 0x0cu) fem_b2 |= 0x01u;
+    uint32_t seq_on[14] = {
+        0x00000001u,
+        0x21000001u | (fem_b2 << 16),
+        0x21000001u | (fem_b2 << 16),
+        0x29000001u | (fem_b1 << 16),
         0x23890001u, 0x238b0001u, 0x238d0001u, 0x238f0001u,
-        0x38800001u, 0x30010a8cu, 0x3800000au, 0x10000000u,
+        0x38800001u | m, 0x30010a8cu | m, 0x3800000au | m, 0x10000000u,
         0x00000001u, 0x00000001u,
     };
     for (uint32_t i = 0u; i < 14u; i++) {
-        uint32_t w = k_seq_on[i];
-        if (i >= 8u && i <= 10u) w |= m;
-        S2_REG32(MDM_SEQ0_RAM + i * 4u) = w;
+        S2_REG32(MDM_SEQ0_RAM + i * 4u) = seq_on[i];
     }
     cm7_dsb();
     cm7_isb();
@@ -201,14 +230,15 @@ static void fire_rxdfe_sequencer(uint32_t ant_mask)
 enum s2_amt_lite_status s2_amt_lite_rxdfe_start(uint32_t ant_mask, uint32_t nco_step,
                                                 uint32_t resampler_step)
 {
-    g_active_mask = ant_mask & 0x0cu;
+    g_active_mask = ant_mask & 0x0fu;
     if (g_active_mask == 0u) return S2_AMT_LITE_BAD_ARGUMENT;
     g_resamp_step = resampler_step;
 
     start_modem_timer();
 
-    if (g_active_mask & 0x04u) init_lane(0u, 2u, nco_step, resampler_step);
-    if (g_active_mask & 0x08u) init_lane(1u, 3u, nco_step, resampler_step);
+    for (unsigned lane = 0u; lane < RXDFE_NUM_LANES; lane++) {
+        if (g_active_mask & (1u << lane)) init_lane(lane, nco_step, resampler_step);
+    }
 
     S2_REG32(RXDFE_GLOB_BASE + 0x20u) = 0xd1d1d0d0u;
     S2_REG32(RXDFE_GLOB_BASE + 0x24u) = 0xfbfbfbfbu;
@@ -226,13 +256,11 @@ enum s2_amt_lite_status s2_amt_lite_rxdfe_start(uint32_t ant_mask, uint32_t nco_
     /* Submit initial batch of descriptors, then fire hardware start sequencer */
     cm7_isb();
     cm7_dsb();
-    if (g_active_mask & 0x04u) {
-        S2_REG32(RXDFE_LANE2_BASE + 0xb4u) = QUEUE_TARGET;
-        g_submitted[0] = QUEUE_TARGET;
-    }
-    if (g_active_mask & 0x08u) {
-        S2_REG32(RXDFE_LANE3_BASE + 0xb4u) = QUEUE_TARGET;
-        g_submitted[1] = QUEUE_TARGET;
+    for (unsigned lane = 0u; lane < RXDFE_NUM_LANES; lane++) {
+        if (g_active_mask & (1u << lane)) {
+            S2_REG32(lane_base(lane) + 0xb4u) = QUEUE_TARGET;
+            g_submitted[lane] = QUEUE_TARGET;
+        }
     }
     cm7_dsb();
 
@@ -242,21 +270,20 @@ enum s2_amt_lite_status s2_amt_lite_rxdfe_start(uint32_t ant_mask, uint32_t nco_
 
 void s2_amt_lite_rxdfe_poll(uint32_t *done_ant2, uint32_t *done_ant3, uint32_t *dma_cursor)
 {
-    for (unsigned idx = 0u; idx < 2u; idx++) {
-        uint32_t mask = (idx == 0u) ? 0x04u : 0x08u;
-        if ((g_active_mask & mask) == 0u) continue;
-        uint32_t base = lane_base(idx);
+    for (unsigned lane = 0u; lane < RXDFE_NUM_LANES; lane++) {
+        if ((g_active_mask & (1u << lane)) == 0u) continue;
+        uint32_t base = lane_base(lane);
         uint32_t done = S2_REG32(base + 0xbcu);
-        uint32_t inflight = g_submitted[idx] - done;
+        uint32_t inflight = g_submitted[lane] - done;
         if (inflight < QUEUE_TARGET) {
             uint32_t add = QUEUE_TARGET - inflight;
             cm7_isb();
             cm7_dsb();
             S2_REG32(base + 0xb4u) = add;
-            g_submitted[idx] += add;
+            g_submitted[lane] += add;
         }
-        if (idx == 0u && done_ant2) *done_ant2 = done;
-        if (idx == 1u && done_ant3) *done_ant3 = done;
+        if (lane == 2u && done_ant2) *done_ant2 = done;
+        if (lane == 3u && done_ant3) *done_ant3 = done;
     }
     if (dma_cursor) {
         *dma_cursor = S2_REG32(DUMP_DMA_BASE + 0x5cu);
@@ -265,9 +292,9 @@ void s2_amt_lite_rxdfe_poll(uint32_t *done_ant2, uint32_t *done_ant3, uint32_t *
 
 void s2_amt_lite_rxdfe_set_nco(uint32_t nco_step)
 {
-    for (unsigned idx = 0u; idx < 2u; idx++) {
+    for (unsigned lane = 0u; lane < RXDFE_NUM_LANES; lane++) {
         for (uint32_t s = 0u; s < DESC_RING_SLOTS; s++) {
-            g_desc_ring[idx][s][29] = nco_step;
+            g_desc_ring[lane][s][29] = nco_step;
         }
     }
     cm7_dsb();
@@ -278,15 +305,14 @@ void s2_amt_lite_rxdfe_set_nco(uint32_t nco_step)
      * After updating g_desc_ring[*][*][29], submit 1 fresh descriptor (slot N+1)
      * so hardware fetches the NEW nco_step, then fire the RXDFE boundary event
      * and wait for done++ so the new NCO is guaranteed latched before returning! */
-    uint32_t done_before[2] = { 0u, 0u };
-    for (unsigned idx = 0u; idx < 2u; idx++) {
-        uint32_t mask = (idx == 0u) ? 0x04u : 0x08u;
-        if ((g_active_mask & mask) == 0u) continue;
-        uint32_t base = lane_base(idx);
-        done_before[idx] = S2_REG32(base + 0xbcu);
-        if (g_submitted[idx] - done_before[idx] <= QUEUE_TARGET) {
+    uint32_t done_before[RXDFE_NUM_LANES] = { 0u, 0u, 0u, 0u };
+    for (unsigned lane = 0u; lane < RXDFE_NUM_LANES; lane++) {
+        if ((g_active_mask & (1u << lane)) == 0u) continue;
+        uint32_t base = lane_base(lane);
+        done_before[lane] = S2_REG32(base + 0xbcu);
+        if (g_submitted[lane] - done_before[lane] <= QUEUE_TARGET) {
             S2_REG32(base + 0xb4u) = 1u;
-            g_submitted[idx] += 1u;
+            g_submitted[lane] += 1u;
         }
     }
     cm7_dsb();
@@ -309,10 +335,9 @@ void s2_amt_lite_rxdfe_set_nco(uint32_t nco_step)
 
     for (uint32_t wait = 0u; wait < 4000u; wait++) {
         uint32_t ready = 1u;
-        for (unsigned idx = 0u; idx < 2u; idx++) {
-            uint32_t mask = (idx == 0u) ? 0x04u : 0x08u;
-            if ((g_active_mask & mask) == 0u) continue;
-            if (S2_REG32(lane_base(idx) + 0xbcu) == done_before[idx]) {
+        for (unsigned lane = 0u; lane < RXDFE_NUM_LANES; lane++) {
+            if ((g_active_mask & (1u << lane)) == 0u) continue;
+            if (S2_REG32(lane_base(lane) + 0xbcu) == done_before[lane]) {
                 ready = 0u;
             }
         }
@@ -344,8 +369,9 @@ void s2_amt_lite_rxdfe_stop(void)
     S2_REG32(MDM_SEQ0_CTRL + 0x18u) = 0u;
     S2_REG32(MDM_SEQ0_CTRL + 0x1cu) = 0u;
     S2_REG32(DUMP_DMA_BASE + 0x38u) = 1u;
-    S2_REG32(RXDFE_LANE2_BASE + 0xa0u) = 0u;
-    S2_REG32(RXDFE_LANE3_BASE + 0xa0u) = 0u;
+    for (unsigned lane = 0u; lane < RXDFE_NUM_LANES; lane++) {
+        S2_REG32(lane_base(lane) + 0xa0u) = 0u;
+    }
     cm7_dsb();
     cm7_isb();
 }

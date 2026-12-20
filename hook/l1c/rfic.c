@@ -378,21 +378,20 @@ static void rx_adc_enable_lane(uint32_t lane, int enable)
     cm7_dsb();
 }
 
-static int g_rfic1_awake = 0;
+static int g_rfic_awake[2] = { 0, 0 };
 
-/* Band 4 (5.8 GHz) RFIC1 (port 1 = ANT2/ANT3) RX-only tune & enable sequence.
+/* Bring up one Band 4 (5.8 GHz) RFIC port strictly in RX-only mode:
+ *   port 0 (0x52008800) = ANT0 (bit 0) + ANT1 (bit 1)
+ *   port 1 (0x52009000) = ANT2 (bit 0) + ANT3 (bit 1)
  * Verified against live timed SPI buffer capture (0x5200e800..0x5200e930) on Goggles 3. */
-enum s2_amt_lite_status s2_amt_lite_rf_start(const volatile struct s2_amt_lite_tune *tune,
-                                             uint32_t *rf_reg_check)
+static enum s2_amt_lite_status rfic_start_port(uint32_t port, uint32_t pair_mask,
+                                               const volatile struct s2_amt_lite_tune *tune,
+                                               uint32_t *rf_reg_check)
 {
-    if ((S2_REG32(AFE_LOCK_REGISTER) & 1u) == 0u) {
-        if (!s2_amt_lite_init_afe()) return S2_AMT_LITE_CLOCK_UNLOCKED;
-    }
-
-    struct spi_port spi = init_port(1u); /* Port 1 (0x52009000) drives Band 4 ANT2 + ANT3 */
-    if (!g_rfic1_awake) {
+    struct spi_port spi = init_port(port);
+    if (!g_rfic_awake[port]) {
         if (!rfic_cold_init(&spi)) return S2_AMT_LITE_TIMEOUT;
-        g_rfic1_awake = 1;
+        g_rfic_awake[port] = 1;
     }
 
     /* 1. Band 4 PLL, VCO & LO distribution enable (stock L1C 0x7301a918: bank 1 0x47=0x1f, 0x54=0x1f;
@@ -418,35 +417,18 @@ enum s2_amt_lite_status s2_amt_lite_rf_start(const volatile struct s2_amt_lite_t
     delay_us(100u);
 
     /* Read back PLL words + status byte from RFIC bank 0 for hardware verification */
-    uint8_t r02 = 0u, r07 = 0u, r06 = 0u, r05 = 0u;
-    (void)spi_read(&spi, 0x02u, &r02);
-    (void)spi_read(&spi, 0x07u, &r07);
-    (void)spi_read(&spi, 0x06u, &r06);
-    (void)spi_read(&spi, 0x05u, &r05);
     if (rf_reg_check) {
+        uint8_t r02 = 0u, r07 = 0u, r06 = 0u, r05 = 0u;
+        (void)spi_read(&spi, 0x02u, &r02);
+        (void)spi_read(&spi, 0x07u, &r07);
+        (void)spi_read(&spi, 0x06u, &r06);
+        (void)spi_read(&spi, 0x05u, &r05);
         *rf_reg_check = ((uint32_t)r02 << 24) | ((uint32_t)r07 << 16) |
                         ((uint32_t)r06 << 8) | (uint32_t)r05;
     }
 
-    /* 2. Enable Band 4 external 5.8 GHz FEM RX LNAs in full high-gain mode:
-     *    - Bank 1 (0x5200c814) = 0x48 (ANT2 RX=0x08, ANT3 RX=0x40; live-verified from stock
-     *      strictly-RX 5917 MHz sequencer cmd 0x29480096).
-     *    - Bank 2 (0x5200c818) = 0x01 (pin 16 antenna switch = 1; pins 18 & 20 [0x14] = 0 so
-     *      5.8 GHz FEMs stay in full RX LNA high-gain instead of LNA bypass!). */
-    uint32_t fem_rx_b1 = 0u;
-    if (tune->ant_mask & 0x04u) fem_rx_b1 |= 0x08u;
-    if (tune->ant_mask & 0x08u) fem_rx_b1 |= 0x40u;
-    S2_REG32(0x5200c868u) = 0u;
-    S2_REG32(0x5200c86cu) = 0u;
-    S2_REG32(0x5200c870u) = 0u;
-    S2_REG32(0x5200c814u) = fem_rx_b1;
-    S2_REG32(0x5200c818u) = 0x00000001u;
-    S2_REG32(0x5200c82cu) = 0x000000f0u;
-    if (tune->ant_mask & 0x04u) rx_adc_enable_lane(2u, 1);
-    if (tune->ant_mask & 0x08u) rx_adc_enable_lane(3u, 1);
-
-    /* 3. Enable RFIC RX LNA/mixer/TIA banks 4..7 (stock L1C 0x7301a63e + table 0x46cc4:
-     *    both Band 4 RX banks 5 (ANT2) & 6 (ANT3) use 0x41=0x04, 0x47=0x04 at 5.8-5.9 GHz) */
+    /* 2. Enable RFIC RX LNA/mixer/TIA banks 4..7 (stock L1C 0x7301a63e + table 0x46cc4:
+     *    Band 4 RX banks 5 & 6 use 0x41=0x04, 0x47=0x04 at 5.8-5.9 GHz) */
     static const uint16_t rx_fe[] = {
         0x7c07u, 0x4103u, 0x4764u,
         0x7c04u, 0x4103u, 0x4764u,
@@ -460,22 +442,22 @@ enum s2_amt_lite_status s2_amt_lite_rf_start(const volatile struct s2_amt_lite_t
         }
     }
 
-    /* 4. Apply initial RX gain & RX-ON latch strobes (live 0x5200e8f0..0x5200e918) */
+    /* 3. Apply initial RX gain & RX-ON latch strobes (live 0x5200e8f0..0x5200e918) */
     uint8_t gidx = gain_db_to_rfic_idx(tune->gain_db);
-    if (tune->ant_mask & 0x04u) {
+    if (pair_mask & 0x01u) {
         if (!spi_write(&spi, 0x25u, gidx) ||
             !spi_write(&spi, 0x20u, 0x01u) ||
             !spi_write(&spi, 0x21u, 0x7du) ||
             !spi_write(&spi, 0x21u, 0x7cu)) return S2_AMT_LITE_TIMEOUT;
     }
-    if (tune->ant_mask & 0x08u) {
+    if (pair_mask & 0x02u) {
         if (!spi_write(&spi, 0x2du, gidx) ||
             !spi_write(&spi, 0x28u, 0x01u) ||
             !spi_write(&spi, 0x29u, 0x7du) ||
             !spi_write(&spi, 0x29u, 0x7cu)) return S2_AMT_LITE_TIMEOUT;
     }
 
-    /* 5. Program calibrated RX LPF (lpf_words[1..5], skipping timed header 0x0780) */
+    /* 4. Program calibrated RX LPF (lpf_words[1..5], skipping timed header 0x0780) */
     for (unsigned i = 1u; i < 6u; i++) {
         uint32_t w = tune->lpf_words[i];
         if (!spi_write(&spi, (uint8_t)(w >> 8), (uint8_t)(w & 0xffu))) {
@@ -483,7 +465,7 @@ enum s2_amt_lite_status s2_amt_lite_rf_start(const volatile struct s2_amt_lite_t
         }
     }
 
-    /* 6. Enable Band 4 5.8 GHz RX LNA resonator banks 9 & 2 (live RX-only 0x5200e948..0x5200e974) */
+    /* 5. Enable Band 4 5.8 GHz RX LNA resonator banks 9 & 2 (live RX-only 0x5200e948..0x5200e974) */
     static const uint16_t rx_lna_5g[] = {
         0x7c09u, 0x4565u, 0x4101u,
         0x7c02u, 0x4525u, 0x4101u,
@@ -499,37 +481,104 @@ enum s2_amt_lite_status s2_amt_lite_rf_start(const volatile struct s2_amt_lite_t
     return S2_AMT_LITE_OK;
 }
 
-enum s2_amt_lite_status s2_amt_lite_rf_set_gain(uint32_t ant_mask, int32_t gain_ant2_db,
-                                                int32_t gain_ant3_db)
+/* Band 4 (5.8 GHz) RFIC0 (ANT0/ANT1) + RFIC1 (ANT2/ANT3) strictly RX-only tune & enable. */
+enum s2_amt_lite_status s2_amt_lite_rf_start(const volatile struct s2_amt_lite_tune *tune,
+                                             uint32_t *rf_reg_check)
 {
-    if ((S2_REG32(AFE_LOCK_REGISTER) & 1u) == 0u) return S2_AMT_LITE_CLOCK_UNLOCKED;
-    struct spi_port spi = init_port(1u);
+    if ((S2_REG32(AFE_LOCK_REGISTER) & 1u) == 0u) {
+        if (!s2_amt_lite_init_afe()) return S2_AMT_LITE_CLOCK_UNLOCKED;
+    }
+
+    uint32_t mask = tune->ant_mask & 0x0fu;
+    if (mask == 0u) return S2_AMT_LITE_BAD_ARGUMENT;
+
+    /* Enable Band 4 external 5.8 GHz FEM RX LNAs in full high-gain mode:
+     *   - Bank 1 (0x5200c814): ANT0=0x10, ANT1=0x80, ANT2=0x08, ANT3=0x40
+     *     (live-verified from stock 5.8 GHz timed buffer: 2-ant=0x2948, 4-ant=0x29d8).
+     *   - Bank 2 (0x5200c818): ANT0/1 switch=0x02, ANT2/3 switch=0x01 (4-ant=0x2103);
+     *     pins 18 & 20 (0x14) stay 0 so 5.8 GHz FEMs remain in full RX LNA high-gain. */
+    uint32_t fem_rx_b1 = 0u;
+    uint32_t fem_rx_b2 = 0u;
+    if (mask & 0x01u) fem_rx_b1 |= 0x10u;
+    if (mask & 0x02u) fem_rx_b1 |= 0x80u;
+    if (mask & 0x04u) fem_rx_b1 |= 0x08u;
+    if (mask & 0x08u) fem_rx_b1 |= 0x40u;
+    if (mask & 0x03u) fem_rx_b2 |= 0x02u;
+    if (mask & 0x0cu) fem_rx_b2 |= 0x01u;
+    S2_REG32(0x5200c868u) = 0u;
+    S2_REG32(0x5200c86cu) = 0u;
+    S2_REG32(0x5200c870u) = 0u;
+    S2_REG32(0x5200c814u) = fem_rx_b1;
+    S2_REG32(0x5200c818u) = fem_rx_b2;
+    S2_REG32(0x5200c82cu) = 0x000000f0u;
+    for (uint32_t lane = 0u; lane < 4u; lane++) {
+        if (mask & (1u << lane)) rx_adc_enable_lane(lane, 1);
+    }
+
+    enum s2_amt_lite_status st = S2_AMT_LITE_OK;
+    if (mask & 0x03u) {
+        st = rfic_start_port(0u, mask & 0x03u, tune, (mask & 0x0cu) ? NULL : rf_reg_check);
+        if (st != S2_AMT_LITE_OK) return st;
+    }
+    if (mask & 0x0cu) {
+        st = rfic_start_port(1u, (mask >> 2) & 0x03u, tune, rf_reg_check);
+        if (st != S2_AMT_LITE_OK) return st;
+    }
+    return S2_AMT_LITE_OK;
+}
+
+static enum s2_amt_lite_status rfic_port_set_gain(uint32_t port, uint32_t pair_mask,
+                                                  int32_t gain_even_db, int32_t gain_odd_db)
+{
+    struct spi_port spi = init_port(port);
     if (!spi_write(&spi, 0x7cu, 0x00u)) return S2_AMT_LITE_TIMEOUT;
-    if (ant_mask & 0x04u) {
-        uint8_t g2 = gain_db_to_rfic_idx(gain_ant2_db);
-        if (!spi_write(&spi, 0x25u, g2) ||
+    if (pair_mask & 0x01u) {
+        uint8_t ge = gain_db_to_rfic_idx(gain_even_db);
+        if (!spi_write(&spi, 0x25u, ge) ||
             !spi_write(&spi, 0x21u, 0x7du) ||
             !spi_write(&spi, 0x21u, 0x7cu)) return S2_AMT_LITE_TIMEOUT;
     }
-    if (ant_mask & 0x08u) {
-        uint8_t g3 = gain_db_to_rfic_idx(gain_ant3_db);
-        if (!spi_write(&spi, 0x2du, g3) ||
+    if (pair_mask & 0x02u) {
+        uint8_t go = gain_db_to_rfic_idx(gain_odd_db);
+        if (!spi_write(&spi, 0x2du, go) ||
             !spi_write(&spi, 0x29u, 0x7du) ||
             !spi_write(&spi, 0x29u, 0x7cu)) return S2_AMT_LITE_TIMEOUT;
     }
     return S2_AMT_LITE_OK;
 }
 
+enum s2_amt_lite_status s2_amt_lite_rf_set_gain(uint32_t ant_mask, int32_t gain_even_db,
+                                                int32_t gain_odd_db)
+{
+    if ((S2_REG32(AFE_LOCK_REGISTER) & 1u) == 0u) return S2_AMT_LITE_CLOCK_UNLOCKED;
+    if (ant_mask & 0x03u) {
+        enum s2_amt_lite_status st = rfic_port_set_gain(0u, ant_mask & 0x03u, gain_even_db, gain_odd_db);
+        if (st != S2_AMT_LITE_OK) return st;
+    }
+    if (ant_mask & 0x0cu) {
+        enum s2_amt_lite_status st = rfic_port_set_gain(1u, (ant_mask >> 2) & 0x03u, gain_even_db, gain_odd_db);
+        if (st != S2_AMT_LITE_OK) return st;
+    }
+    return S2_AMT_LITE_OK;
+}
+
+static void rfic_port_stop(uint32_t port, uint32_t pair_mask)
+{
+    struct spi_port spi = init_port(port);
+    (void)spi_write(&spi, 0x7cu, 0x00u);
+    if (pair_mask & 0x01u) (void)spi_write(&spi, 0x20u, 0x00u);
+    if (pair_mask & 0x02u) (void)spi_write(&spi, 0x28u, 0x00u);
+    (void)spi_write(&spi, 0x00u, 0x00u);
+}
+
 void s2_amt_lite_rf_stop(uint32_t ant_mask)
 {
     if ((S2_REG32(AFE_LOCK_REGISTER) & 1u) == 0u) return;
-    struct spi_port spi = init_port(1u);
-    (void)spi_write(&spi, 0x7cu, 0x00u);
-    if (ant_mask & 0x04u) (void)spi_write(&spi, 0x20u, 0x00u);
-    if (ant_mask & 0x08u) (void)spi_write(&spi, 0x28u, 0x00u);
-    (void)spi_write(&spi, 0x00u, 0x00u);
-    if (ant_mask & 0x04u) rx_adc_enable_lane(2u, 0);
-    if (ant_mask & 0x08u) rx_adc_enable_lane(3u, 0);
+    if (ant_mask & 0x03u) rfic_port_stop(0u, ant_mask & 0x03u);
+    if (ant_mask & 0x0cu) rfic_port_stop(1u, (ant_mask >> 2) & 0x03u);
+    for (uint32_t lane = 0u; lane < 4u; lane++) {
+        if (ant_mask & (1u << lane)) rx_adc_enable_lane(lane, 0);
+    }
     S2_REG32(0x5200c814u) = 0u;
     S2_REG32(0x5200c818u) &= ~0x00000014u;
     cm7_dsb();
