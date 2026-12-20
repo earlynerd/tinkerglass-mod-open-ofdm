@@ -809,7 +809,7 @@ static int run_scan(int gain_db, const char *out_path,
                     const char *boot_path, const char *rpc_path) {
     int loaded_here = 0;
     if (!s2_radio_present()) {
-        int lrc = l1c_path ? radio_load_s2_lite(ap_path, l1c_path, &g_stop)
+        int lrc = l1c_path ? radio_load_s2_lite_cp(ap_path, l1c_path, cp_path, &g_stop)
                            : radio_load_s2(ap_path, cp_path, &g_stop);
         if (lrc < 0) return 1;
         loaded_here = 1;
@@ -899,8 +899,9 @@ static int run_live_s2(int freq_mhz, int band_sel, int use_nco, int gain_db, int
     if (!s2_radio_present()) {
         int lrc;
         if (l1c_path) {
-            fprintf(stderr, "open_ofdm: loading WIP standalone L1C AMT Lite firmware (%s, %s)\n", ap_path, l1c_path);
-            lrc = radio_load_s2_lite(ap_path, l1c_path, &g_stop);
+            fprintf(stderr, "open_ofdm: loading standalone L1C AMT Lite + CP MRC firmware (%s, %s, %s)\n",
+                    ap_path, l1c_path, cp_path);
+            lrc = radio_load_s2_lite_cp(ap_path, l1c_path, cp_path, &g_stop);
         } else {
             fprintf(stderr, "open_ofdm: loading standalone Sparrow2 firmware (%s, %s)\n", ap_path, cp_path);
             lrc = radio_load_s2(ap_path, cp_path, &g_stop);
@@ -930,16 +931,17 @@ static int run_live_s2(int freq_mhz, int band_sel, int use_nco, int gain_db, int
         lctx.freq_mhz = freq_mhz;
         lctx.band = band;
         lctx.tuned_us = now_us();
-        const int two_ant = __atomic_load_n(&g_diversity, __ATOMIC_RELAXED) ? 1 : 0;
-        const unsigned ant_mask = two_ant ? ((1u << 2) | (1u << 3)) : (1u << 2);
+        const int div_on = __atomic_load_n(&g_diversity, __ATOMIC_RELAXED) ? 1 : 0;
+        const int ant_mode = !div_on ? 0 : (l1c_path ? 4 : 2);
+        const unsigned ant_mask = (ant_mode == 4) ? 0x0fu : (ant_mode ? ((1u << 2) | (1u << 3)) : (1u << 2));
         __atomic_store_n(&g_div_changed, 0, __ATOMIC_RELAXED);
         hud_update_state(0u, gain_db, ant_mask, 0, NULL, 0.0, ch_idx);
         snprintf(detail, sizeof detail, "%s %d MHz (%s %d-ant S2)",
-                 ofdm_ch_label(freq_mhz), freq_mhz, ofdm_band_name(band), two_ant ? 2 : 1);
+                 ofdm_ch_label(freq_mhz), freq_mhz, ofdm_band_name(band), ant_mode ? ant_mode : 1);
         draw_status_screen(&lctx, "TUNING", HUD_WHITE, NULL, NULL);
 
-        if (s2_radio_tune(freq_mhz, band == OFDM_BAND_NARROW, two_ant, gain_db, use_nco, 1) < 0 ||
-            s2_radio_start(two_ant, 1) < 0) {
+        if (s2_radio_tune(freq_mhz, band == OFDM_BAND_NARROW, ant_mode, gain_db, use_nco, 1) < 0 ||
+            s2_radio_start(ant_mode, 1) < 0) {
             fprintf(stderr, "open_ofdm: s2_radio tune/start failed at %d MHz\n", freq_mhz);
             draw_status_screen(&lctx, "TUNE FAILED", HUD_RED, "SEE OPENOFDM LOG", NULL);
             usleep(2000000);
@@ -1072,7 +1074,7 @@ static int run_live_s2(int freq_mhz, int band_sel, int use_nco, int gain_db, int
                 pic_times(&pic, pt, sizeof pt);
                 snprintf(logline, sizeof logline,
                          "open_ofdm (s2): %dMHz %d-ant chunks/2s=%llu rdrop=%u locked=%d mode=%s frames=%llu shown=%llu rep=%llu drop=%llu evm=%.1fdB | %s\n",
-                         freq_mhz, two_ant ? 2 : 1, (unsigned long long)dc, rst.ring_drops,
+                         freq_mhz, ant_mode ? ant_mode : 1, (unsigned long long)dc, rst.ring_drops,
                          st.locked, st.mode ? st.mode->name : "?",
                          (unsigned long long)st.frames, (unsigned long long)log_shown,
                          (unsigned long long)__atomic_load_n(&pic.ps.replaced, __ATOMIC_RELAXED),
@@ -1099,12 +1101,28 @@ static int run_live_s2(int freq_mhz, int band_sel, int use_nco, int gain_db, int
                     fst.ap_avg_dsp_us, fst.ap_avg_ap_us, fst.ap_max_proc_us);
             struct s2_ofdm_telem tm;
             if (s2_radio_telem(&tm) == 0) {
-                fprintf(stderr,
-                        "open_ofdm (s2): telem state=%u gA2=%+d(rms=%u pk=%u) gA3=%+d(rms=%u pk=%u) "
-                        "nco=%+dHz cfo=%+dHz coh=%u/1024 slip=%+d(cnt=%u rev=%u) agc=%u ovr=%u\n",
-                        tm.state, tm.gain_a2, tm.rms_a2, tm.peak_a2, tm.gain_a3, tm.rms_a3, tm.peak_a3,
-                        tm.nco_hz, tm.cfo_resid_hz, tm.cp_coh_q10, tm.slip_total, tm.slip_count, tm.slip_rev,
-                        tm.agc_updates, tm.overruns);
+                if (tm.ant_mask == 0x0fu) {
+                    fprintf(stderr,
+                            "open_ofdm (s2): telem state=%u A0=%+d(rms=%u pk=%u) A1=%+d(rms=%u pk=%u) "
+                            "A2=%+d(rms=%u pk=%u) A3=%+d(rms=%u pk=%u) clip=0x%x share=%u/%u/%u/%u "
+                            "cp=%uus(%u) nco=%+dHz cfo=%+dHz coh=%u/1024 slip=%+d(cnt=%u rev=%u) agc=%u ovr=%u\n",
+                            tm.state,
+                            tm.gain_a0, tm.rms_a0, tm.peak_a0, tm.gain_a1, tm.rms_a1, tm.peak_a1,
+                            tm.gain_a2, tm.rms_a2, tm.peak_a2, tm.gain_a3, tm.rms_a3, tm.peak_a3,
+                            tm.clip_mask,
+                            (tm.share_q8 >> 0) & 0xffu, (tm.share_q8 >> 8) & 0xffu,
+                            (tm.share_q8 >> 16) & 0xffu, (tm.share_q8 >> 24) & 0xffu,
+                            tm.cp_build_us, tm.cp_builds,
+                            tm.nco_hz, tm.cfo_resid_hz, tm.cp_coh_q10, tm.slip_total, tm.slip_count, tm.slip_rev,
+                            tm.agc_updates, tm.overruns);
+                } else {
+                    fprintf(stderr,
+                            "open_ofdm (s2): telem state=%u gA2=%+d(rms=%u pk=%u) gA3=%+d(rms=%u pk=%u) "
+                            "nco=%+dHz cfo=%+dHz coh=%u/1024 slip=%+d(cnt=%u rev=%u) agc=%u ovr=%u\n",
+                            tm.state, tm.gain_a2, tm.rms_a2, tm.peak_a2, tm.gain_a3, tm.rms_a3, tm.peak_a3,
+                            tm.nco_hz, tm.cfo_resid_hz, tm.cp_coh_q10, tm.slip_total, tm.slip_count, tm.slip_rev,
+                            tm.agc_updates, tm.overruns);
+                }
             }
         }
         ps_stop(&pic.ps);
@@ -1261,7 +1279,7 @@ static int run_live_eval_s2(int freq_mhz, ofdm_band_t band, int two_ant, int gai
 
     int loaded_here = 0;
     if (!s2_radio_present()) {
-        int lrc = l1c_path ? radio_load_s2_lite(ap_path, l1c_path, &g_stop)
+        int lrc = l1c_path ? radio_load_s2_lite_cp(ap_path, l1c_path, cp_path, &g_stop)
                            : radio_load_s2(ap_path, cp_path, &g_stop);
         if (lrc < 0) {
             fprintf(stderr, "[live-eval] ERROR: failed to boot Sparrow2 firmware\n");
@@ -1357,7 +1375,7 @@ static int run_live_eval_s2(int freq_mhz, ofdm_band_t band, int two_ant, int gai
     fprintf(stderr,
             "[live-eval] DONE: freq=%dMHz band=%s ants=%d dur=%.2fs syms=%llu chunks=%llu rdrop=%u "
             "ap_ovr=%u ap_avg=%u us [dsp=%u ap=%u] max=%u us\n",
-            freq_mhz, ofdm_band_name(band), two_ant ? 2 : 1, elapsed_s,
+            freq_mhz, ofdm_band_name(band), (two_ant == 4) ? 4 : (two_ant ? 2 : 1), elapsed_s,
             (unsigned long long)syms, (unsigned long long)fst.chunks, fst.ring_drops,
             fst.ap_overruns, fst.ap_avg_proc_us, fst.ap_avg_dsp_us, fst.ap_avg_ap_us, fst.ap_max_proc_us);
     fprintf(stderr,
@@ -1368,12 +1386,29 @@ static int run_live_eval_s2(int freq_mhz, ofdm_band_t band, int two_ant, int gai
             (unsigned long long)osd->packets, (unsigned long long)osd->bad);
     struct s2_ofdm_telem tm;
     if (s2_radio_telem(&tm) == 0) {
-        fprintf(stderr,
-                "[live-eval] telem: state=%u gA2=%+d(rms=%u pk=%u) gA3=%+d(rms=%u pk=%u) "
-                "nco=%+dHz cfo=%+dHz coh=%u/1024 slip=%+d(cnt=%u rev=%u) agc=%u ovr=%u\n",
-                tm.state, tm.gain_a2, tm.rms_a2, tm.peak_a2, tm.gain_a3, tm.rms_a3, tm.peak_a3,
-                tm.nco_hz, tm.cfo_resid_hz, tm.cp_coh_q10, tm.slip_total, tm.slip_count, tm.slip_rev,
-                tm.agc_updates, tm.overruns);
+        if (tm.ant_mask == 0x0fu) {
+            fprintf(stderr,
+                    "[live-eval] telem: state=%u A0=%+ddB(rms=%u pk=%u) A1=%+ddB(rms=%u pk=%u) "
+                    "A2=%+ddB(rms=%u pk=%u) A3=%+ddB(rms=%u pk=%u) clip=0x%x share=%u/%u/%u/%u "
+                    "cp=%uus(%u) nco=%+dHz cfo=%+dHz coh=%u/1024 slip=%+d(cnt=%u rev=%u) agc=%u ovr=%u\n",
+                    tm.state,
+                    tm.gain_a0, tm.rms_a0, tm.peak_a0, tm.gain_a1, tm.rms_a1, tm.peak_a1,
+                    tm.gain_a2, tm.rms_a2, tm.peak_a2, tm.gain_a3, tm.rms_a3, tm.peak_a3,
+                    tm.clip_mask,
+                    (tm.share_q8 >> 0) & 0xffu, (tm.share_q8 >> 8) & 0xffu,
+                    (tm.share_q8 >> 16) & 0xffu, (tm.share_q8 >> 24) & 0xffu,
+                    tm.cp_build_us, tm.cp_builds,
+                    tm.nco_hz, tm.cfo_resid_hz, tm.cp_coh_q10, tm.slip_total, tm.slip_count, tm.slip_rev,
+                    tm.agc_updates, tm.overruns);
+        } else {
+            fprintf(stderr,
+                    "[live-eval] telem: state=%u gA2=%+d(rms=%u pk=%u) gA3=%+d(rms=%u pk=%u) "
+                    "clip=0x%x cp=%uus(%u) nco=%+dHz cfo=%+dHz coh=%u/1024 slip=%+d(cnt=%u rev=%u) agc=%u ovr=%u\n",
+                    tm.state, tm.gain_a2, tm.rms_a2, tm.peak_a2, tm.gain_a3, tm.rms_a3, tm.peak_a3,
+                    tm.clip_mask, tm.cp_build_us, tm.cp_builds,
+                    tm.nco_hz, tm.cfo_resid_hz, tm.cp_coh_q10, tm.slip_total, tm.slip_count, tm.slip_rev,
+                    tm.agc_updates, tm.overruns);
+        }
     }
 
     ofdm_nv12_qa_set_duration_ms(&ectx.qa, elapsed_s * 1000.0);
@@ -1397,7 +1432,7 @@ static int run_dsp_test(const char *ap_path, const char *cp_path, const char *l1
                         const char *boot_path, const char *rpc_path) {
     int loaded_here = 0, rc = 1;
     if (!s2_radio_present()) {
-        int lrc = l1c_path ? radio_load_s2_lite(ap_path, l1c_path, &g_stop)
+        int lrc = l1c_path ? radio_load_s2_lite_cp(ap_path, l1c_path, cp_path, &g_stop)
                            : radio_load_s2(ap_path, cp_path, &g_stop);
         if (lrc < 0) return 1;
         loaded_here = 1;
@@ -1437,10 +1472,84 @@ static int run_dsp_test(const char *ap_path, const char *cp_path, const char *l1
         if (p > max_spur) max_spur = p;
     }
     const double sfdr_db = 10.0 * log10(best_p / (max_spur > 1e-12 ? max_spur : 1e-12));
-    const int pass = (best_k == k0 && sfdr_db >= 65.0);
-    fprintf(stderr, "dsp-test: noop=%.2fus fft1024=%.2fus peak_bin=%d/%d sfdr=%.1fdB %s\n",
+    int pass = (best_k == k0 && sfdr_db >= 65.0);
+
+    /* Phase D Stage D1: verify OP_OFDM_UNPACK_4ANT (shift=4) + OP_OFDM_MRC4_COMBINE bit-exact. */
+    uint32_t unp_cyc = 0u, mrc4_cyc = 0u;
+    int unp_mis = 0, mrc4_mis = 0;
+    {
+        int8_t raw8[1024 * 8];
+        int16_t out02[1024 * 4], out13[1024 * 4];
+        uint32_t rng = 0xD14A4701u;
+        for (int i = 0; i < 1024 * 8; i++) {
+            rng = rng * 1664525u + 1013904223u;
+            raw8[i] = (int8_t)(rng >> 24);
+        }
+        if (s2_radio_dsp_write(0x32000u, raw8, sizeof raw8) < 0 ||
+            s2_radio_dsp_call(DSP_OP_OFDM_UNPACK_4ANT, 0x32000u, 0x2E000u, 4u, &unp_cyc) < 0 ||
+            s2_radio_dsp_read(0x2E000u, out02, sizeof out02) < 0 ||
+            s2_radio_dsp_read(0x30000u, out13, sizeof out13) < 0) {
+            fprintf(stderr, "dsp-test: OP_OFDM_UNPACK_4ANT failed\n");
+            goto out;
+        }
+        for (int n = 0; n < 1024; n++) {
+            const int16_t e0i = (int16_t)((int)raw8[8 * n + 0] << 4);
+            const int16_t e0q = (int16_t)((int)raw8[8 * n + 1] << 4);
+            const int16_t e1i = (int16_t)((int)raw8[8 * n + 2] << 4);
+            const int16_t e1q = (int16_t)((int)raw8[8 * n + 3] << 4);
+            const int16_t e2i = (int16_t)((int)raw8[8 * n + 4] << 4);
+            const int16_t e2q = (int16_t)((int)raw8[8 * n + 5] << 4);
+            const int16_t e3i = (int16_t)((int)raw8[8 * n + 6] << 4);
+            const int16_t e3q = (int16_t)((int)raw8[8 * n + 7] << 4);
+            if (out02[4 * n + 0] != e0i || out02[4 * n + 1] != e0q ||
+                out02[4 * n + 2] != e2i || out02[4 * n + 3] != e2q ||
+                out13[4 * n + 0] != e1i || out13[4 * n + 1] != e1q ||
+                out13[4 * n + 2] != e3i || out13[4 * n + 3] != e3q) {
+                unp_mis++;
+            }
+        }
+        static int16_t w4[4 * 1024 * 2], y4[4 * 1024 * 2], z4[1024 * 2];
+        for (int i = 0; i < 4 * 1024 * 2; i++) {
+            rng = rng * 1664525u + 1013904223u;
+            w4[i] = (int16_t)((int32_t)(rng >> 18) - 8192);
+            rng = rng * 1664525u + 1013904223u;
+            y4[i] = (int16_t)((int32_t)(rng >> 20) - 2048);
+        }
+        if (s2_radio_dsp_write(0x20000u, w4, sizeof w4) < 0 ||
+            s2_radio_dsp_write(0x3C000u, y4, sizeof y4) < 0 ||
+            s2_radio_dsp_call(DSP_OP_OFDM_MRC4_COMBINE, 0x3C000u, 0x20000u, 0x4C000u, &mrc4_cyc) < 0 ||
+            s2_radio_dsp_read(0x4C000u, z4, sizeof z4) < 0) {
+            fprintf(stderr, "dsp-test: OP_OFDM_MRC4_COMBINE failed\n");
+            goto out;
+        }
+        for (int k = 0; k < 1024; k++) {
+            int32_t zr = 0, zi = 0;
+            for (int a = 0; a < 4; a++) {
+                const int32_t wr = w4[(a * 1024 + k) * 2 + 0];
+                const int32_t wi = w4[(a * 1024 + k) * 2 + 1];
+                const int32_t yr = y4[(a * 1024 + k) * 2 + 0];
+                const int32_t yi = y4[(a * 1024 + k) * 2 + 1];
+                int32_t pr = (wr * yr + wi * yi) >> 15;
+                int32_t pi = (wr * yi - wi * yr) >> 15;
+                if (pr > 32767) pr = 32767; else if (pr < -32768) pr = -32768;
+                if (pi > 32767) pi = 32767; else if (pi < -32768) pi = -32768;
+                zr += pr;
+                zi += pi;
+                if (zr > 32767) zr = 32767; else if (zr < -32768) zr = -32768;
+                if (zi > 32767) zi = 32767; else if (zi < -32768) zi = -32768;
+            }
+            if (z4[2 * k] != (int16_t)zr || z4[2 * k + 1] != (int16_t)zi) mrc4_mis++;
+        }
+        if (unp_mis != 0 || mrc4_mis != 0) pass = 0;
+    }
+
+    fprintf(stderr, "dsp-test: noop=%.2fus fft1024=%.2fus(peak=%d/%d sfdr=%.1fdB) "
+                    "unpack4=%.2fus(mis=%d) mrc4=%.2fus(mis=%d) %s\n",
             (double)noop_cyc / 416.0, (double)fft_cyc / 416.0,
-            best_k, k0, sfdr_db, pass ? "PASS" : "FAIL");
+            best_k, k0, sfdr_db,
+            (double)unp_cyc / 416.0, unp_mis,
+            (double)mrc4_cyc / 416.0, mrc4_mis,
+            pass ? "PASS" : "FAIL");
     rc = pass ? 0 : 1;
 out:
     s2_radio_close();
@@ -1460,7 +1569,10 @@ int main(int argc, char **argv) {
     const char *rpc_path  = TG_PATH_CURRENT "/mods/open_ofdm/assets/dsp_rpc.bin";
     if (argc >= 2 && strcmp(argv[1], "stock") == 0) return radio_stock(1) == 0 ? 0 : 1;
     if (argc >= 4 && strcmp(argv[1], "load-s2") == 0) return radio_load_s2(argv[2], argv[3], &g_stop) == 0 ? 0 : 1;
-    if (argc >= 4 && strcmp(argv[1], "load-s2-lite") == 0) return radio_load_s2_lite(argv[2], argv[3], &g_stop) == 0 ? 0 : 1;
+    if (argc >= 4 && strcmp(argv[1], "load-s2-lite") == 0) {
+        const char *opt_cp = (argc >= 5) ? argv[4] : NULL;
+        return radio_load_s2_lite_cp(argv[2], argv[3], opt_cp, &g_stop) == 0 ? 0 : 1;
+    }
 
     if (argc >= 2 && strcmp(argv[1], "demod-batch") == 0) {
         s2_demod_batch_cfg_t cfg;
@@ -1473,6 +1585,8 @@ int main(int argc, char **argv) {
         for (int i = 2; i < argc; i++) {
             if (strcmp(argv[i], "--ant1") == 0) cfg.ants = 1;
             else if (strcmp(argv[i], "--ant2") == 0) cfg.ants = 2;
+            else if (strcmp(argv[i], "--ant4") == 0) cfg.ants = 4;
+            else if (strcmp(argv[i], "--ants") == 0 && i + 1 < argc) cfg.ants = atoi(argv[++i]);
             else if (strcmp(argv[i], "--wrap") == 0) cfg.wrap_test = 1;
             else if (strcmp(argv[i], "--live-fe") == 0) cfg.live_fe = 1;
             else if (strcmp(argv[i], "--offset") == 0 && i + 1 < argc) cfg.offset_hz = atof(argv[++i]);
@@ -1494,14 +1608,14 @@ int main(int argc, char **argv) {
             else { fprintf(stderr, "[demod-batch] unknown arg: %s\n", argv[i]); return 1; }
         }
         if (!cfg.iq_path || !cfg.out_path) {
-            fprintf(stderr, "Usage: open_ofdm_view demod-batch <file.iq> [--ant1|--ant2] [--offset HZ] [--live-fe] "
+            fprintf(stderr, "Usage: open_ofdm_view demod-batch <file.iq> [--ant1|--ant2|--ant4] [--offset HZ] [--live-fe] "
                             "[--loop-syms N] [--sec S|--max-syms N] [--cfo-hz HZ] [--drift-hz-s HZ/S] "
                             "[--cp-off SAMPS] [--l1c-lite] -o <out.s2sym|->\n");
             return 1;
         }
         int loaded_here = 0;
         if (!s2_radio_present()) {
-            int lrc = batch_l1c_lite ? radio_load_s2_lite(ap_path, l1c_path, &g_stop)
+            int lrc = batch_l1c_lite ? radio_load_s2_lite_cp(ap_path, l1c_path, cp_path, &g_stop)
                                      : radio_load_s2(ap_path, cp_path, &g_stop);
             if (lrc < 0) return 1;
             loaded_here = 1;
@@ -1526,7 +1640,13 @@ int main(int argc, char **argv) {
                 ev_band = (strcmp(b, "narrow") == 0) ? OFDM_BAND_NARROW : OFDM_BAND_WIDE;
             }
             else if (strcmp(argv[i], "--ant1") == 0) ev_two_ant = 0;
-            else if (strcmp(argv[i], "--ant2") == 0) ev_two_ant = 1;
+            else if (strcmp(argv[i], "--ant2") == 0) ev_two_ant = 2;
+            else if (strcmp(argv[i], "--ant4") == 0) { ev_two_ant = 4; ev_l1c_lite = 1; }
+            else if (strcmp(argv[i], "--ants") == 0 && i + 1 < argc) {
+                int na = atoi(argv[++i]);
+                ev_two_ant = (na == 4) ? 4 : ((na == 1) ? 0 : 2);
+                if (na == 4) ev_l1c_lite = 1;
+            }
             else if (strcmp(argv[i], "--gain") == 0 && i + 1 < argc) ev_gain = atoi(argv[++i]);
             else if (strcmp(argv[i], "--nco") == 0 && i + 1 < argc) ev_nco = atoi(argv[++i]) ? 1 : 0;
             else if (strcmp(argv[i], "--iqmc") == 0 && i + 1 < argc) ev_opts.iqmc_mode = atoi(argv[++i]);

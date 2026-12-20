@@ -32,13 +32,25 @@ import sys
 import tempfile
 
 REPO = Path(__file__).resolve().parent.parent
-SRC = REPO / "hook" / "ap_ofdm.c"
-LD = REPO / "hook" / "ap_ofdm.ld"
-OUT = REPO / "assets" / "ap_ofdm.bin"
 
-MAX_BYTES = 163840
-EXPECT_SP = 0x2006E500
-VTOR_BASE = 0x00000400
+TARGETS = {
+    "ap": {
+        "src": REPO / "hook" / "ap_ofdm.c",
+        "ld": REPO / "hook" / "ap_ofdm.ld",
+        "out": REPO / "assets" / "ap_ofdm.bin",
+        "max_bytes": 163840,
+        "expect_sp": 0x2006E500,
+        "vtor_base": 0x00000400,
+    },
+    "cp": {
+        "src": REPO / "hook" / "cp_ofdm.c",
+        "ld": REPO / "hook" / "cp_ofdm.ld",
+        "out": REPO / "assets" / "cp_ofdm.bin",
+        "max_bytes": 65536,
+        "expect_sp": 0x2006DE50,
+        "vtor_base": 0x00000000,
+    },
+}
 
 
 def find_ndk() -> Path | None:
@@ -137,31 +149,37 @@ def elf32_symbols(elf_bytes: bytes) -> list[str]:
     return names
 
 
-def verify_binary(raw: bytes, elf_bytes: bytes | None = None) -> None:
+def verify_binary(raw: bytes, cfg: dict, elf_bytes: bytes | None = None) -> None:
+    name = cfg["out"].name
+    max_bytes = cfg["max_bytes"]
+    expect_sp = cfg["expect_sp"]
+    vtor_base = cfg["vtor_base"]
     size = len(raw)
-    if not (64 <= size <= MAX_BYTES):
-        raise SystemExit(f"ERROR: ap_ofdm.bin size out of range: {size} B (max {MAX_BYTES} B)")
+    if not (64 <= size <= max_bytes):
+        raise SystemExit(f"ERROR: {name} size out of range: {size} B (max {max_bytes} B)")
     sp, pc = struct.unpack_from("<II", raw, 0)
-    if sp != EXPECT_SP:
-        raise SystemExit(f"ERROR: unexpected initial SP 0x{sp:08x} (expected 0x{EXPECT_SP:08x})")
-    if (pc & 1) != 1 or not (VTOR_BASE <= (pc & ~1) < VTOR_BASE + size):
-        raise SystemExit(f"ERROR: unexpected Reset_Handler 0x{pc:08x}")
+    if sp != expect_sp:
+        raise SystemExit(f"ERROR: {name} unexpected initial SP 0x{sp:08x} (expected 0x{expect_sp:08x})")
+    if (pc & 1) != 1 or not (vtor_base <= (pc & ~1) < vtor_base + size):
+        raise SystemExit(f"ERROR: {name} unexpected Reset_Handler 0x{pc:08x}")
     if elf_bytes is not None:
         syms = elf32_symbols(elf_bytes)
         soft_fp = sorted(s for s in syms if s.startswith("__aeabi_f") or s.startswith("__aeabi_cf"))
         if soft_fp:
-            raise SystemExit(f"ERROR: software-float helper symbols present in ELF: {soft_fp}")
+            raise SystemExit(f"ERROR: software-float helper symbols present in {name} ELF: {soft_fp}")
     sha = hashlib.sha256(raw).hexdigest()[:16]
-    print(f"[ok] ap_ofdm.bin = {size} / {MAX_BYTES} B ({100.0 * size / MAX_BYTES:.1f}%) "
+    print(f"[ok] {name} = {size} / {max_bytes} B ({100.0 * size / max_bytes:.1f}%) "
           f"sp=0x{sp:08x} pc=0x{pc:08x} sha256={sha}...")
 
 
-def compile_ap_ofdm(kind: str, tool: object) -> tuple[bytes, bytes]:
-    with tempfile.TemporaryDirectory(prefix="ap_ofdm_build_") as tmp:
+def compile_image(kind: str, tool: object, cfg: dict) -> tuple[bytes, bytes]:
+    src: Path = cfg["src"]
+    ld: Path = cfg["ld"]
+    with tempfile.TemporaryDirectory(prefix="s2_cm7_build_") as tmp:
         td = Path(tmp)
-        obj = td / "ap_ofdm.o"
-        elf = td / "ap_ofdm.elf"
-        bin_path = td / "ap_ofdm.bin"
+        obj = td / "img.o"
+        elf = td / "img.elf"
+        bin_path = td / "img.bin"
 
         if kind == "zig":
             zig = tool
@@ -176,9 +194,9 @@ def compile_ap_ofdm(kind: str, tool: object) -> tuple[bytes, bytes]:
                 "-O3", "-fomit-frame-pointer", "-ffp-contract=off",
                 "-ffreestanding", "-fno-builtin", "-std=gnu11",
                 "-Wall", "-Wextra", "-Werror",
-                "-c", str(SRC), "-o", str(obj),
+                "-c", str(src), "-o", str(obj),
             ], check=True, env=env)
-            subprocess.run([str(zig), "ld.lld", "-T", str(LD), "-o", str(elf), str(obj)], check=True, env=env)
+            subprocess.run([str(zig), "ld.lld", "-T", str(ld), "-o", str(elf), str(obj)], check=True, env=env)
             subprocess.run([str(zig), "objcopy", "-O", "binary", str(elf), str(bin_path)], check=True, env=env)
         elif kind == "ndk":
             cc, lld, objcopy = tool  # type: ignore[misc]
@@ -190,9 +208,9 @@ def compile_ap_ofdm(kind: str, tool: object) -> tuple[bytes, bytes]:
                 "-O3", "-fomit-frame-pointer", "-ffp-contract=off",
                 "-ffreestanding", "-fno-builtin", "-std=gnu11",
                 "-Wall", "-Wextra", "-Werror",
-                "-c", str(SRC), "-o", str(obj),
+                "-c", str(src), "-o", str(obj),
             ], check=True)
-            subprocess.run([str(lld), "-T", str(LD), "-o", str(elf), str(obj)], check=True)
+            subprocess.run([str(lld), "-T", str(ld), "-o", str(elf), str(obj)], check=True)
             subprocess.run([str(objcopy), "-O", "binary", str(elf), str(bin_path)], check=True)
         elif kind == "gcc":
             gcc, objcopy = tool  # type: ignore[misc]
@@ -203,7 +221,7 @@ def compile_ap_ofdm(kind: str, tool: object) -> tuple[bytes, bytes]:
                 "-O3", "-fomit-frame-pointer", "-ffp-contract=off",
                 "-ffreestanding", "-fno-builtin", "-nostdlib", "-std=gnu11",
                 "-Wall", "-Wextra", "-Werror",
-                "-T", str(LD), str(SRC), "-o", str(elf),
+                "-T", str(ld), str(src), "-o", str(elf),
             ], check=True)
             subprocess.run([str(objcopy), "-O", "binary", str(elf), str(bin_path)], check=True)
         else:
@@ -213,42 +231,51 @@ def compile_ap_ofdm(kind: str, tool: object) -> tuple[bytes, bytes]:
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Build or verify hard-float assets/ap_ofdm.bin")
+    ap = argparse.ArgumentParser(description="Build or verify hard-float assets/{ap,cp}_ofdm.bin")
+    ap.add_argument("--target", choices=("ap", "cp", "all"), default="all",
+                    help="Which Cortex-M7 image(s) to build (default: all)")
     ap.add_argument("--toolchain", choices=("auto", "zig", "ndk", "gcc"), default="auto")
     ap.add_argument("--zig", default=None, help="Path to zig executable")
     ap.add_argument("--check", action="store_true",
-                    help="Rebuild and verify byte-exact match against committed assets/ap_ofdm.bin")
+                    help="Rebuild and verify byte-exact match against committed assets")
     ap.add_argument("--verify", action="store_true",
-                    help="Inspect committed assets/ap_ofdm.bin header/size without compiling")
+                    help="Inspect committed assets header/size without compiling")
     args = ap.parse_args()
 
+    keys = ["ap", "cp"] if args.target == "all" else [args.target]
+
     if args.verify:
-        if not OUT.is_file():
-            raise SystemExit(f"ERROR: {OUT} not found")
-        verify_binary(OUT.read_bytes())
+        for k in keys:
+            cfg = TARGETS[k]
+            out: Path = cfg["out"]
+            if not out.is_file():
+                raise SystemExit(f"ERROR: {out} not found")
+            verify_binary(out.read_bytes(), cfg)
         return 0
 
     kind, tool = detect_toolchain(args.toolchain, args.zig)
-    print(f"[build] toolchain={kind} src={SRC.relative_to(REPO)}")
-    raw, elf = compile_ap_ofdm(kind, tool)
-    verify_binary(raw, elf)
+    for k in keys:
+        cfg = TARGETS[k]
+        out = cfg["out"]
+        print(f"[build] target={k} toolchain={kind} src={cfg['src'].relative_to(REPO)}")
+        raw, elf = compile_image(kind, tool, cfg)
+        verify_binary(raw, cfg, elf)
 
-    if args.check:
-        if not OUT.is_file():
-            raise SystemExit(f"ERROR: {OUT} missing (run without --check to generate)")
-        existing = OUT.read_bytes()
-        if existing != raw:
-            raise SystemExit(
-                f"ERROR: {OUT.relative_to(REPO)} differs from rebuilt output "
-                f"(committed {len(existing)} B vs rebuilt {len(raw)} B). "
-                "Re-run build_ap_ofdm.py with the pinned toolchain if hook/ap_ofdm.c changed."
-            )
-        print(f"[check] {OUT.relative_to(REPO)} matches byte-for-byte ({len(raw)} B)")
-        return 0
-
-    OUT.parent.mkdir(parents=True, exist_ok=True)
-    OUT.write_bytes(raw)
-    print(f"[write] {OUT.relative_to(REPO)} ({len(raw)} B)")
+        if args.check:
+            if not out.is_file():
+                raise SystemExit(f"ERROR: {out} missing (run without --check to generate)")
+            existing = out.read_bytes()
+            if existing != raw:
+                raise SystemExit(
+                    f"ERROR: {out.relative_to(REPO)} differs from rebuilt output "
+                    f"(committed {len(existing)} B vs rebuilt {len(raw)} B). "
+                    "Re-run build_ap_ofdm.py with the pinned toolchain if firmware changed."
+                )
+            print(f"[check] {out.relative_to(REPO)} matches byte-for-byte ({len(raw)} B)")
+        else:
+            out.parent.mkdir(parents=True, exist_ok=True)
+            out.write_bytes(raw)
+            print(f"[write] {out.relative_to(REPO)} ({len(raw)} B)")
     return 0
 
 

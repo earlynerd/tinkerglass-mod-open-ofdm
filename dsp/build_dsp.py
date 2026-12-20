@@ -58,7 +58,7 @@ RPC_BATCH_REM_ADDR  = 0x00000164
 RPC_MAGIC_READY = 0x53325250  # "S2RP"
 RPC_STATUS_OK   = 0x53324F4B  # "S2OK"
 
-# Sequential opcodes (1..25) matching hook/dsp_offload.h
+# Sequential opcodes (1..27) matching hook/dsp_offload.h
 OP_FFT64           = 1
 OP_FFT128          = 2
 OP_FFT256          = 3
@@ -84,6 +84,8 @@ OP_OFDM_ROT_SLICE    = 22
 OP_EXEC_BATCH        = 23
 OP_OFDM_FFT1024_2ANT = 24
 OP_OFDM_NCO_MIX_2ANT = 25
+OP_OFDM_UNPACK_4ANT  = 26
+OP_OFDM_MRC4_COMBINE = 27
 
 # Joint 2-antenna 64x16 interleaved Radix-4 FFT1024 DMEM tables (inside reserved < 0x20000!)
 OFDM_2ANT_BITREV_A_DMEM = 0x0001D400  # 64 B  : [bitrev4(i)*2 * 256] (even rows = ANT A)
@@ -228,6 +230,8 @@ def build_dsp_rpc_container(
         "do_exec_batch",       # 23 = OP_EXEC_BATCH
         "do_ofdm_fft1024_2ant",# 24 = OP_OFDM_FFT1024_2ANT
         "do_ofdm_nco_mix_2ant",# 25 = OP_OFDM_NCO_MIX_2ANT
+        "do_ofdm_unpack_4ant", # 26 = OP_OFDM_UNPACK_4ANT
+        "do_ofdm_mrc4_combine",# 27 = OP_OFDM_MRC4_COMBINE
     ]
     for grp_start in range(0, len(all_targets), 4):
         chunk = all_targets[grp_start : grp_start + 4]
@@ -652,6 +656,26 @@ def build_dsp_rpc_container(
     asm.br("cmd_done")
     asm.nop(2)
 
+    # OP 26: Zero-transpose 4x8-bit -> dual 16-bit interleaved pair unpacker ({ANT0,ANT2} + {ANT1,ANT3})
+    #   a0 = raw_4x8b_dmem (4B aligned, 8 KiB), a1 = pair02_dmem (8 KiB), a2 = pair13_dmem (8 KiB), a3 = shift (0..8)
+    asm.label("do_ofdm_unpack_4ant")
+    _emit_reload_a0_a3(asm)
+    asm.call_label("sub_ofdm_unpack_4ant")
+    asm.nop(2)
+    asm.mov32_d(0, 0)
+    asm.br("cmd_done")
+    asm.nop(2)
+
+    # OP 27: Single-pass 4-antenna per-subcarrier Q15 MRC combiner
+    #   a0 = y_base_dmem (4x4K Y0..Y3), a1 = w_base_dmem (4x4K W0..W3), a2 = z_out_dmem (4K), a3 = n_bins (32x)
+    asm.label("do_ofdm_mrc4_combine")
+    _emit_reload_a0_a3(asm)
+    asm.call_label("sub_ofdm_mrc4_combine")
+    asm.nop(2)
+    asm.mov32_d(0, 0)
+    asm.br("cmd_done")
+    asm.nop(2)
+
     # 6. Completion fence: if batch_rem > 0, chain immediately to next command in DMEM with zero
     #    AP mailbox handshake! Otherwise restore clean vector modes, signal "S2OK", clear cmd_op.
     asm.label("cmd_done")
@@ -724,6 +748,8 @@ def build_dsp_rpc_container(
     ofdm_kern.emit_sub_ofdm_mrc_combine(asm, label="sub_ofdm_mrc_combine")
     ofdm_kern.emit_sub_ofdm_rot_slice(asm,   label="sub_ofdm_rot_slice")
     ofdm_kern.emit_sub_ofdm_nco_mix_2ant(asm,label="sub_ofdm_nco_mix_2ant")
+    ofdm_kern.emit_sub_ofdm_unpack_4ant(asm, label="sub_ofdm_unpack_4ant")
+    ofdm_kern.emit_sub_ofdm_mrc4_combine(asm,label="sub_ofdm_mrc4_combine")
     kern.emit_sub_twiddle_mul(asm, label="sub_twiddle_mul")
     kern.emit_sub_transpose_4x4(asm, label="sub_transpose_4x4")
     kern.emit_sub_transpose_vtrans(asm, label="sub_transpose_vtrans")
@@ -1287,6 +1313,70 @@ def verify_dsp_rpc(
     assert sqnr_nco >= 45.0, f"OP_OFDM_NCO_MIX_2ANT SQNR={sqnr_nco:.1f} dB < 45 dB"
     print(f"[PASS] OP_OFDM_NCO_MIX_2ANT: {pkts_nco} pkts (~{pkts_nco/780.0:.2f} us @ 780 MHz), SQNR={sqnr_nco:.1f} dB!")
 
+    # 13. Full 4-antenna OP_EXEC_BATCH chain: UNPACK_4ANT -> 2x FFT1024_2ANT -> MRC4_COMBINE!
+    if ofdm_2ant_blob is not None:
+        m4: dict[int, int] = {}
+        ant4_c: list[list[complex]] = [[], [], [], []]
+        raw4_bytes = bytearray(8192)
+        for a in range(4):
+            sp_c = [complex(rng.choice([-1, 1]), rng.choice([-1, 1])) if k else 0j for k in range(1024)]
+            td = [z.conjugate() for z in _ref_fft_f64([z * 64.0 for z in sp_c], 1.0)]
+            rms = math.sqrt(sum(abs(z) ** 2 for z in td) / 1024.0)
+            for n, z in enumerate(td):
+                iv = max(-128, min(127, int(round(z.real * 18.0 / rms))))
+                qv = max(-128, min(127, int(round(z.imag * 18.0 / rms))))
+                raw4_bytes[n * 8 + a * 2 + 0] = iv & 0xFF
+                raw4_bytes[n * 8 + a * 2 + 1] = qv & 0xFF
+                ant4_c[a].append(complex(iv << 4, qv << 4))
+        # Load raw 4x8b at 0x32004 (intentionally 4B-unaligned!)
+        for wi in range(0, 8192, 4):
+            m4[0x32004 + wi] = struct.unpack_from("<I", raw4_bytes, wi)[0]
+        # Random Q15 weights W0..W3 at 0x20000..0x23FFF
+        w4_ref: list[list[tuple[int, int]]] = []
+        for a in range(4):
+            wa = []
+            for k in range(1024):
+                wr, wi_v = rng.randint(-12000, 12000), rng.randint(-12000, 12000)
+                wa.append((wr, wi_v))
+                m4[0x20000 + a * 0x1000 + k * 4] = (wr & 0xFFFF) | ((wi_v & 0xFFFF) << 16)
+            w4_ref.append(wa)
+        # Stage D0.3 DMEM layout: UNPACK=0x2E000/0x30000, FFT_SCR=0x26000, Y0..Y3=0x3C000..0x3FFFF, Z=0x4C000
+        cmds4 = [
+            (OP_OFDM_UNPACK_4ANT,  0x32004, 0x2E000, 0x30000, 4),
+            (OP_OFDM_FFT1024_2ANT, 0x2E000, 0x3C000, 0x3E000, 0x26000),  # PAIR02 -> Y0, Y2
+            (OP_OFDM_FFT1024_2ANT, 0x30000, 0x3D000, 0x3F000, 0x26000),  # PAIR13 -> Y1, Y3
+            (OP_OFDM_MRC4_COMBINE, 0x3C000, 0x20000, 0x4C000, 1024),     # Y0..Y3 x W0..W3 -> Z
+        ]
+        for ci, entry in enumerate(cmds4):
+            for wi, val in enumerate(entry):
+                m4[0x2A800 + ci * 20 + wi * 4] = val
+        sim4, pkts4 = _run_op(
+            OP_EXEC_BATCH, 0x2A800, len(cmds4), 0, 0,
+            dmem=m4, load_tables=True, max_packets=250_000,
+        )
+        # Verify Y0..Y3 SQNR AND exact MRC4_COMBINE bit-match against Y0..Y3!
+        y_got: list[list[tuple[int, int]]] = []
+        for a in range(4):
+            ya = [struct.unpack("<2h", struct.pack("<I", sim4.read_u32(0x3C000 + a * 0x1000 + 4 * k))) for k in range(1024)]
+            y_got.append(ya)
+            ref_a = _ref_fft_f64(ant4_c[a], 8.0)
+            e2_a = sum(abs(complex(g[0], g[1]) - r) ** 2 for g, r in zip(ya, ref_a))
+            p2_a = sum(abs(r) ** 2 for r in ref_a)
+            sqnr_4 = 10.0 * math.log10(p2_a / max(e2_a, 1e-12))
+            assert sqnr_4 >= 45.0, f"4-ant batch Y{a} SQNR={sqnr_4:.1f} dB < 45 dB"
+        bad_z = 0
+        for k in range(1024):
+            ar = ai = 0
+            for a in range(4):
+                pr, pi = ofdm_kern._cmul_conj_q15(y_got[a][k], w4_ref[a][k])
+                ar = ((ar + pr + 32768) & 0xFFFF) - 32768
+                ai = ((ai + pi + 32768) & 0xFFFF) - 32768
+            gr, gi = struct.unpack("<2h", struct.pack("<I", sim4.read_u32(0x4C000 + 4 * k)))
+            if (gr, gi) != (ar, ai):
+                bad_z += 1
+        assert bad_z == 0, f"4-ant batch MRC4_COMBINE: {bad_z}/1024 mismatches!"
+        print(f"[PASS] 4-ant OP_EXEC_BATCH (UNPACK->2xFFT2ANT->MRC4): {pkts4} pkts (~{pkts4/780.0:.2f} us @ 780 MHz), 0/1024 MRC4 mismatches!")
+
 
 def main() -> int:
     repo_root = Path(__file__).resolve().parent.parent
@@ -1326,7 +1416,7 @@ def main() -> int:
         print(f"[ok] Wrote {len(container)} B -> {args.output}")
         print(f"Clean-room DSP RPC engine: PMEM={len(words)*2} B @ 0x000002c0, "
               f"boot={len(boot_bytes)} B @ 0x{DEFAULT_BOOT_ADDR:08x}, "
-              f"stage=0x{args.stage_addr:08x}, container={len(container)} B (25 ops, FFT 64..2048)")
+              f"stage=0x{args.stage_addr:08x}, container={len(container)} B (27 ops, FFT 64..2048)")
 
     if args.disasm:
         for ln in ceva_asm.disasm_words(words, 0x000002C0):

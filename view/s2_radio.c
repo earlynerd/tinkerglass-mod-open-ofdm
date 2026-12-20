@@ -346,12 +346,23 @@ int s2_radio_open(const char *dsp_boot_path, const char *dsp_rpc_path) {
     return 0;
 }
 
+static inline uint32_t s2_ant_mask_from_mode(int ant_mode) {
+    if (ant_mode == 4) return 0x0fu;
+    return ant_mode ? 0x0cu : 0x04u;
+}
+
+static inline int s2_ant_count_from_mode(int ant_mode) {
+    if (ant_mode == 4) return 4;
+    return ant_mode ? 2 : 1;
+}
+
 int s2_radio_tune(int freq_mhz, int band_narrow, int two_ant, int gain_db, int use_nco, int do_iqmc) {
     if (g_s2.fd < 0 || g_s2.streaming) return -1;
     struct s2_usb_rsp rsp;
 
     if (g_s2.amt_lite) {
-        const uint32_t ant_mask = two_ant ? 0x0cu : 0x04u;
+        const uint32_t ant_mask = s2_ant_mask_from_mode(two_ant);
+        const int n_ants = s2_ant_count_from_mode(two_ant);
         if (s2_rpc(g_s2.fd, S2_USB_OP_AMT_LITE, S2_AMT_LITE_QUERY, 0u, 0u, 0u, &rsp, NULL, 0u) != 0 ||
             rsp.status != 0u) {
             fprintf(stderr, "s2_radio: AMT Lite QUERY failed st=0x%08x\n", rsp.status);
@@ -382,8 +393,8 @@ int s2_radio_tune(int freq_mhz, int band_narrow, int two_ant, int gain_db, int u
             (void)s2_rpc(g_s2.fd, S2_USB_OP_AMT_LITE, S2_AMT_LITE_SET_NCO, 0u, 0u, 0u, &rsp, NULL, 0u);
         }
         usleep(5000);
-        fprintf(stderr, "s2_radio: AMT Lite tuned %d MHz (lo=%u kHz, nco_step=0x%08x, 27.0 MS/s, %d-ant, gain=%d dB, nco=%d)\n",
-                freq_mhz, rsp.v1, rsp.v2, two_ant ? 2 : 1, gain_db, use_nco);
+        fprintf(stderr, "s2_radio: AMT Lite tuned %d MHz (lo=%u kHz, nco_step=0x%08x, 27.0 MS/s, %d-ant mask=0x%x, gain=%d dB, nco=%d)\n",
+                freq_mhz, rsp.v1, rsp.v2, n_ants, ant_mask, gain_db, use_nco);
         return 0;
     }
 
@@ -454,7 +465,7 @@ static void send_midstream_stop(int fd) {
 
 int s2_radio_gain(int gain_db, int two_ant) {
     if (g_s2.fd < 0) return -1;
-    uint32_t ant_mask = two_ant ? 0x0cu : 0x04u;
+    uint32_t ant_mask = s2_ant_mask_from_mode(two_ant);
     if (g_s2.streaming) {
         struct s2_usb_cmd cmd = {
             .magic = S2_USB_PROTO_MAGIC,
@@ -589,13 +600,15 @@ static void *s2_reader_fn(void *arg) {
 
 int s2_radio_start(int two_ant, int auto_fe) {
     if (g_s2.fd < 0 || g_s2.streaming) return -1;
+    const uint32_t ant_mask = s2_ant_mask_from_mode(two_ant);
+    const int n_ants = s2_ant_count_from_mode(two_ant);
     const uint32_t track = (g_s2_opts.track >= 0)
                          ? ((uint32_t)g_s2_opts.track & S2_DEMOD_TRACK_MASK)
-                         : (two_ant ? (S2_DEMOD_TRACK_XSIGN | S2_DEMOD_TRACK_RECOVER)
-                                    : (2u | S2_DEMOD_TRACK_RECOVER));
+                         : ((n_ants >= 2) ? (S2_DEMOD_TRACK_XSIGN | S2_DEMOD_TRACK_RECOVER)
+                                          : (2u | S2_DEMOD_TRACK_RECOVER));
     const int dc_hole = (!g_s2.amt_lite && radio_s2_lo_khz() < 250) ? 1 : 0;
     const int do_hold = (g_s2_opts.gain_hold_db != S2_GAIN_HOLD_OFF) ? 1 : 0;
-    uint32_t a0 = (two_ant ? 0x0cu : 0x04u)
+    uint32_t a0 = ant_mask
                 | S2_FFT_FLAG_SHL3
                 | (auto_fe ? S2_FFT_FLAG_AUTO_FE : 0u)
                 | (track << S2_DEMOD_TRACK_SHIFT)
@@ -620,7 +633,7 @@ int s2_radio_start(int two_ant, int auto_fe) {
     fprintf(stderr,
             "s2_radio: DEMOD_STREAM started (%d-ant track=%u slip=%d level=%d catchup=%d keep_shift=%d "
             "skip_ahead=%d agc_peaks=%d dc_hole=%d%s)\n",
-            two_ant ? 2 : 1, (rsp.v3 >> 27) & 0x1fu,
+            n_ants, (rsp.v3 >> 27) & 0x1fu,
             (rsp.v3 & S2_DEMOD_RSP_SLIP) ? 1 : 0,
             (rsp.v3 & S2_DEMOD_RSP_LEVEL) ? 1 : 0,
             (rsp.v3 & S2_DEMOD_RSP_CATCHUP) ? 1 : 0,
@@ -701,6 +714,23 @@ int s2_radio_telem(struct s2_ofdm_telem *out) {
     return 0;
 }
 
+int s2_radio_csi_snap(struct s2_csi_snap *out) {
+    if (!out || g_s2.fd < 0 || g_s2.streaming) return -1;
+    struct s2_usb_rsp rsp;
+    for (int tries = 0; tries < 3; tries++) {
+        struct s2_csi_snap tmp;
+        if (s2_rpc(g_s2.fd, S2_USB_OP_MEM_READ, S2_CSI_SNAP_GLOBAL,
+                   (uint32_t)sizeof tmp, 0u, 0u, &rsp, &tmp, sizeof tmp) != 0 || rsp.status != 0u) {
+            return -1;
+        }
+        if (tmp.magic == S2_CSI_SNAP_MAGIC && tmp.gen_start != 0u && tmp.gen_start == tmp.gen_end) {
+            *out = tmp;
+            return 0;
+        }
+    }
+    return -1;
+}
+
 void s2_radio_stop(void) {
     if (!g_s2.streaming) return;
     g_s2.stop_req = 1;
@@ -765,7 +795,8 @@ int s2_radio_demod_batch(const s2_demod_batch_cfg_t *cfg) {
     if (!cfg || !cfg->iq_path || !cfg->out_path || !cfg->boot_path || !cfg->rpc_path) return -1;
     const int is_stdout = (strcmp(cfg->out_path, "-") == 0);
     FILE *logf = is_stdout ? stderr : stdout;
-    const int ants = (cfg->ants == 1) ? 1 : 2;
+    const int ants = (cfg->ants == 4) ? 4 : ((cfg->ants == 1) ? 1 : 2);
+    const int fmt_4x8b = (ants == 4) ? 1 : 0;
     const double fs = 27.0e6;
     uint32_t max_syms = cfg->max_syms;
     if (cfg->dur_sec > 0.0 && max_syms == 0u) {
@@ -798,29 +829,36 @@ int s2_radio_demod_batch(const s2_demod_batch_cfg_t *cfg) {
         return -1;
     }
 
-    double mi[2] = { 0.0, 0.0 }, mq[2] = { 0.0, 0.0 }, ciq[2] = { 0.0, 0.0 }, gq[2] = { 1.0, 1.0 };
-    for (int a = 0; a < 2; a++) {
+    double mi[4] = { 0, 0, 0, 0 }, mq[4] = { 0, 0, 0, 0 }, ciq[4] = { 0, 0, 0, 0 }, gq[4] = { 1, 1, 1, 1 };
+    const int n_cal_ants = fmt_4x8b ? 4 : 2;
+    const int8_t *cal_s8 = (const int8_t *)cal_raw;
+    for (int a = 0; a < n_cal_ants; a++) {
         for (size_t i = 0; i < ncal; i++) {
-            mi[a] += cal_raw[4u * i + 2u * a];
-            mq[a] += cal_raw[4u * i + 2u * a + 1u];
+            mi[a] += fmt_4x8b ? (double)cal_s8[8u * i + 2u * a]      : (double)cal_raw[4u * i + 2u * a];
+            mq[a] += fmt_4x8b ? (double)cal_s8[8u * i + 2u * a + 1u] : (double)cal_raw[4u * i + 2u * a + 1u];
         }
         mi[a] /= (double)ncal;
         mq[a] /= (double)ncal;
         double vi = 0.0, vq = 0.0, cov = 0.0;
         for (size_t i = 0; i < ncal; i++) {
-            double di = cal_raw[4u * i + 2u * a] - mi[a];
-            double dq = cal_raw[4u * i + 2u * a + 1u] - mq[a];
+            double di = (fmt_4x8b ? (double)cal_s8[8u * i + 2u * a]      : (double)cal_raw[4u * i + 2u * a]) - mi[a];
+            double dq = (fmt_4x8b ? (double)cal_s8[8u * i + 2u * a + 1u] : (double)cal_raw[4u * i + 2u * a + 1u]) - mq[a];
             vi += di * di;
             vq += dq * dq;
             cov += di * dq;
         }
-        ciq[a] = cov / (vi + 1e-12);
-        double rho = cov / sqrt(vi * vq + 1e-12);
-        gq[a] = sqrt(vi / (vq * (1.0 - rho * rho) + 1e-12));
+        if (fmt_4x8b) {
+            ciq[a] = 0.0;
+            gq[a]  = 1.0;
+        } else {
+            ciq[a] = cov / (vi + 1e-12);
+            double rho = cov / sqrt(vi * vq + 1e-12);
+            gq[a] = sqrt(vi / (vq * (1.0 - rho * rho) + 1e-12));
+        }
     }
 
     const double w0 = -2.0 * 3.14159265358979323846 * cfg->offset_hz / fs;
-    const int acq_a = 1;
+    const int acq_a = fmt_4x8b ? 0 : 1;
     size_t np12 = (ncal < 12u * 1056u) ? ncal : (12u * 1056u);
     double *p_re = (double *)malloc(np12 * sizeof(double));
     double *p_im = (double *)malloc(np12 * sizeof(double));
@@ -829,8 +867,8 @@ int s2_radio_demod_batch(const s2_demod_batch_cfg_t *cfg) {
         return -1;
     }
     for (size_t i = 0; i < np12; i++) {
-        double di = cal_raw[4u * i + 2u * acq_a] - mi[acq_a];
-        double dq = (cal_raw[4u * i + 2u * acq_a + 1u] - mq[acq_a] - ciq[acq_a] * di) * gq[acq_a];
+        double di = (fmt_4x8b ? (double)cal_s8[8u * i + 2u * acq_a]      : (double)cal_raw[4u * i + 2u * acq_a]) - mi[acq_a];
+        double dq = ((fmt_4x8b ? (double)cal_s8[8u * i + 2u * acq_a + 1u] : (double)cal_raw[4u * i + 2u * acq_a + 1u]) - mq[acq_a] - ciq[acq_a] * di) * gq[acq_a];
         double ang = w0 * (double)i;
         double cs = cos(ang), sn = sin(ang);
         p_re[i] = di * cs - dq * sn;
@@ -948,15 +986,30 @@ int s2_radio_demod_batch(const s2_demod_batch_cfg_t *cfg) {
                 cs = cos(a);
                 sn = sin(a);
             }
-            for (int a = 0; a < 2; a++) {
-                double di = raw_batch[4u * i + 2u * a] - mi[a];
-                double dq = (raw_batch[4u * i + 2u * a + 1u] - mq[a] - ciq[a] * di) * gq[a];
-                double yr = di * cs - dq * sn;
-                double yi = di * sn + dq * cs;
-                if (yr > 2047.0) yr = 2047.0; else if (yr < -2048.0) yr = -2048.0;
-                if (yi > 2047.0) yi = 2047.0; else if (yi < -2048.0) yi = -2048.0;
-                iq_batch[4u * i + 2u * a]      = (int16_t)llround(yr);
-                iq_batch[4u * i + 2u * a + 1u] = (int16_t)llround(yi);
+            if (fmt_4x8b) {
+                const int8_t *r8 = (const int8_t *)raw_batch;
+                int8_t *o8 = (int8_t *)iq_batch;
+                for (int a = 0; a < 4; a++) {
+                    double di = (double)r8[8u * i + 2u * a] - mi[a];
+                    double dq = (double)r8[8u * i + 2u * a + 1u] - mq[a];
+                    double yr = di * cs - dq * sn;
+                    double yi = di * sn + dq * cs;
+                    if (yr > 127.0) yr = 127.0; else if (yr < -128.0) yr = -128.0;
+                    if (yi > 127.0) yi = 127.0; else if (yi < -128.0) yi = -128.0;
+                    o8[8u * i + 2u * a]      = (int8_t)llround(yr);
+                    o8[8u * i + 2u * a + 1u] = (int8_t)llround(yi);
+                }
+            } else {
+                for (int a = 0; a < 2; a++) {
+                    double di = raw_batch[4u * i + 2u * a] - mi[a];
+                    double dq = (raw_batch[4u * i + 2u * a + 1u] - mq[a] - ciq[a] * di) * gq[a];
+                    double yr = di * cs - dq * sn;
+                    double yi = di * sn + dq * cs;
+                    if (yr > 2047.0) yr = 2047.0; else if (yr < -2048.0) yr = -2048.0;
+                    if (yi > 2047.0) yi = 2047.0; else if (yi < -2048.0) yi = -2048.0;
+                    iq_batch[4u * i + 2u * a]      = (int16_t)llround(yr);
+                    iq_batch[4u * i + 2u * a + 1u] = (int16_t)llround(yi);
+                }
             }
             double ncs = cs * step_cs - sn * step_sn;
             sn = cs * step_sn + sn * step_cs;
@@ -986,13 +1039,20 @@ int s2_radio_demod_batch(const s2_demod_batch_cfg_t *cfg) {
         (void)fwrite(pkts, sizeof(struct s2_ofdm_sym_pkt), cur_syms, fo);
         if (batches < 6u) {
             uint32_t fr_ap = s2_read32(fd, 0x733f0208u);
-            uint32_t fr_gj = s2_read32(fd, 0x733f020cu);
-            uint32_t fr_nb = s2_read32(fd, 0x733f0210u);
-            int32_t  fr_dt = (int32_t)s2_read32(fd, 0x733f0218u);
             int32_t  fr_nc = (int32_t)s2_read32(fd, 0x733f0220u);
-            fprintf(logf, "[demod-batch] b=%2u tot32=%6.1f us dsp32=%6.1f us ap32=%6.1f us gj=%u nb=%u dt=%+.3f slip=%+d nco=%+.1fHz\n",
+            uint32_t fr_cp = s2_read32(fd, 0x733f0230u);
+            uint32_t fr_cb = s2_read32(fd, 0x733f0234u);
+            uint32_t fr_ti = s2_read32(fd, 0x733f0238u);
+            uint32_t fr_tp = s2_read32(fd, 0x733f023cu);
+            uint32_t fr_ts = s2_read32(fd, 0x733f0240u);
+            uint32_t fr_tc = s2_read32(fd, 0x733f0244u);
+            uint32_t fr_ci = s2_read32(fd, 0x733f0248u);
+            fprintf(logf, "[demod-batch] b=%2u tot32=%6.1f dsp32=%6.1f ap32=%6.1f [inv=%.0f pre=%.0f slc=%.0f cpw=%.0f] cp=%.0f(%u) ing=%.1f slip=%+d nco=%+.1fHz\n",
                     batches, 2.0 * (double)rsp.v0 / 416.0, 2.0 * (double)rsp.v1 / 416.0,
-                    2.0 * (double)fr_ap / 416.0, fr_gj, fr_nb, (double)fr_dt / 1000.0,
+                    2.0 * (double)fr_ap / 416.0,
+                    2.0 * (double)fr_ti / 416.0, 2.0 * (double)fr_tp / 416.0,
+                    2.0 * (double)fr_ts / 416.0, 2.0 * (double)fr_tc / 416.0,
+                    (double)fr_cp / 416.0, fr_cb, (double)fr_ci / 416.0,
                     (int32_t)rsp.v2, (double)fr_nc / 16.0);
         }
         if (cur_syms == BATCH_SYMS) {
@@ -1022,16 +1082,17 @@ int s2_radio_demod_batch(const s2_demod_batch_cfg_t *cfg) {
         if (!cfg->live_fe && bad_streak >= 8u && pos + 8u * 1056u < n_samps) {
             if (fseeko(fi, (off_t)pos * 8, SEEK_SET) == 0 &&
                 fread(raw_batch, 8u, 8u * 1056u, fi) == 8u * 1056u) {
+                const int8_t *r8 = (const int8_t *)raw_batch;
                 double bm = -1.0; int bo = 0;
                 for (int off = 0; off < 1056; off += 2) {
                     double ar = 0.0, ai = 0.0;
                     for (int sym = 0; sym < 6; sym++) {
                         size_t b = (size_t)(sym * 1056 + off);
                         for (int k = 0; k < 32; k++) {
-                            double di0 = raw_batch[4u * (b + k) + 2u * acq_a] - mi[acq_a];
-                            double dq0 = (raw_batch[4u * (b + k) + 2u * acq_a + 1u] - mq[acq_a] - ciq[acq_a] * di0) * gq[acq_a];
-                            double di1 = raw_batch[4u * (b + k + 1024) + 2u * acq_a] - mi[acq_a];
-                            double dq1 = (raw_batch[4u * (b + k + 1024) + 2u * acq_a + 1u] - mq[acq_a] - ciq[acq_a] * di1) * gq[acq_a];
+                            double di0 = (fmt_4x8b ? (double)r8[8u * (b + k) + 2u * acq_a]      : (double)raw_batch[4u * (b + k) + 2u * acq_a]) - mi[acq_a];
+                            double dq0 = ((fmt_4x8b ? (double)r8[8u * (b + k) + 2u * acq_a + 1u] : (double)raw_batch[4u * (b + k) + 2u * acq_a + 1u]) - mq[acq_a] - ciq[acq_a] * di0) * gq[acq_a];
+                            double di1 = (fmt_4x8b ? (double)r8[8u * (b + k + 1024) + 2u * acq_a]      : (double)raw_batch[4u * (b + k + 1024) + 2u * acq_a]) - mi[acq_a];
+                            double dq1 = ((fmt_4x8b ? (double)r8[8u * (b + k + 1024) + 2u * acq_a + 1u] : (double)raw_batch[4u * (b + k + 1024) + 2u * acq_a + 1u]) - mq[acq_a] - ciq[acq_a] * di1) * gq[acq_a];
                             ar += di0 * di1 + dq0 * dq1;
                             ai += di0 * dq1 - dq0 * di1;
                         }
@@ -1063,6 +1124,10 @@ int s2_radio_demod_batch(const s2_demod_batch_cfg_t *cfg) {
     int32_t  final_cfo_q4 = (int32_t)s2_read32(fd, 0x733f0224u);
     int32_t  final_cp_tot = (int32_t)s2_read32(fd, 0x733f0228u);
     uint32_t final_cp_cnt = s2_read32(fd, 0x733f022cu);
+    uint32_t final_cp_bld = s2_read32(fd, 0x733f0230u);
+    uint32_t final_cp_cnt2 = s2_read32(fd, 0x733f0234u);
+    struct s2_csi_snap csi;
+    int have_csi = (s2_radio_csi_snap(&csi) == 0);
     const double wall_s = (double)(now_us() - t_wall0) / 1e6;
 
     if (!is_stdout) fclose(fo);
@@ -1076,6 +1141,23 @@ int s2_radio_demod_batch(const s2_demod_batch_cfg_t *cfg) {
     double avg32_us = batches ? (2.0 * ((double)sum_tot_cyc / (double)batches) / 416.0) : 0.0;
     double dsp32_us = batches ? (2.0 * ((double)sum_dsp_cyc / (double)batches) / 416.0) : 0.0;
     double max32_us = 2.0 * (double)max_tot_cyc / 416.0;
+    if (have_csi) {
+        double h_rms[4] = { 0.0, 0.0, 0.0, 0.0 };
+        for (int a = 0; a < 4; a++) {
+            double acc = 0.0;
+            for (int k = 0; k < 112; k++) {
+                uint32_t hw = csi.h_comb_q15[a][k];
+                double hr = (double)(int16_t)(hw & 0xffffu);
+                double hi = (double)(int16_t)(hw >> 16);
+                acc += hr * hr + hi * hi;
+            }
+            h_rms[a] = sqrt(acc / 112.0);
+        }
+        fprintf(logf, "[demod-batch] csi-snap: gen=%u sym=%u ants=%u sh=%d clip=0x%x cp_bld=%.1fus(%u) h_rms=%.0f/%.0f/%.0f/%.0f\n",
+                csi.w_gen, csi.sym_idx, csi.ants, csi.sh, csi.clip_mask,
+                (double)final_cp_bld / 416.0, final_cp_cnt2,
+                h_rms[0], h_rms[1], h_rms[2], h_rms[3]);
+    }
     fprintf(logf, "[demod-batch] DONE: syms=%u (%.2fs, loops=%u) in %.2fs | 32-sym avg=%.1f us (%.1f%% RT) [DSP=%.1f us] max=%.1f us | slips=%+d relocks=%u | nco=%+.1f Hz cfo=%+.1f Hz cp_anchor=%+d(cnt=%u)\n",
             total_syms, (double)total_syms * 1056.0 / fs, loops, wall_s,
             avg32_us, 100.0 * avg32_us / 1251.56, dsp32_us, max32_us,

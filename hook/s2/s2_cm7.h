@@ -212,10 +212,13 @@ static inline void s2_cp_mpu_init_sdk(void)
     cm7_mpu_set_region(7u, 0xe0000000u, CM7_RASR_SIZE_1M,   CM7_RASR_ATTR_PPB_RW_XN);
     /* R8: L1C ITCM 0x71000000 (1 MiB, non-cacheable RW/XN) */
     cm7_mpu_set_region(8u, 0x71000000u, CM7_RASR_SIZE_1M,   CM7_RASR_ATTR_RAM_RW_XN);
+    /* R9: Phase D DSP<->CP SHARERAM staging 0x73310000 (64 KiB, WB-WA cacheable, overrides R6!) */
+    cm7_mpu_set_region(9u, 0x73310000u, CM7_RASR_SIZE_64K,  CM7_RASR_ATTR_RAM_WBWA_XN);
 
     S2_REG32(CM7_MPU_CTRL) = CM7_MPU_ENABLE | CM7_MPU_PRIVDEFENA;
     cm7_dsb();
     cm7_isb();
+    cm7_dcache_enable();
 }
 
 #endif /* S2_CM7_H */

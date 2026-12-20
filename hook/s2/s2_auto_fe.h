@@ -59,7 +59,8 @@ struct s2_agc_ch {
 };
 
 struct s2_auto_fe {
-    uint32_t ant_mask;       /* 0x04=ANT2, 0x08=ANT3, 0x0c=both */
+    uint32_t ant_mask;       /* 0x04=ANT2, 0x08=ANT3, 0x0c=2-ant, 0x0f=4-ant 4x8-bit */
+    uint32_t fmt_4x8b;       /* 1 when ant_mask == 0x0f (4x8-bit packed IQ), 0 for 2x16-bit */
     uint32_t f_adc_hz;       /* 221000000 (AFE 0x21) or 247000000 (AFE 0x25) */
     uint32_t use_dsp_nco;    /* 1: keep HW RXDFE NCO frozen; CEVA-XC DSP NCO tracks CFO phase-continuously */
     uint32_t allow_acq;      /* 1: allow s2_auto_cp_acquire inside tick (0 while demod locked to avoid 180 us spike) */
@@ -69,6 +70,8 @@ struct s2_auto_fe {
     uint32_t lock_ticks;
     uint32_t loss_ticks;
     uint32_t acq_cd;
+    struct s2_agc_ch agc_a0;
+    struct s2_agc_ch agc_a1;
     struct s2_agc_ch agc_a2;
     struct s2_agc_ch agc_a3;
     uint32_t agc_updates;
@@ -84,12 +87,23 @@ struct s2_auto_fe {
     uint32_t slip_vote_cnt;
     uint32_t slip_cd;
     uint32_t cp_coh_q10;
+    uint32_t rms_a0;
+    uint32_t rms_a1;
     uint32_t rms_a2;
     uint32_t rms_a3;
+    uint32_t peak_a0;
+    uint32_t peak_a1;
     uint32_t peak_a2;
     uint32_t peak_a3;
+    uint32_t over_a0;
+    uint32_t over_a1;
     uint32_t over_a2;        /* low16: count >= 1450, high16: count >= 1750 */
     uint32_t over_a3;
+    uint32_t clip_pct[4];    /* per-antenna clipping percentage [0..100] */
+    uint32_t clip_mask;      /* 4-bit clipping-excluded antenna mask with hysteresis (50%/25%) */
+    uint32_t cp_build_us;    /* mirrored from CP MRC ctrl for telemetry */
+    uint32_t cp_builds;
+    uint32_t share_q8;       /* packed 4 x uint8 combining share */
     uint32_t agc_peaks;      /* S2_DEMOD_AGC_PEAKS: panic needs >=3 samples & >=2 ticks post-change */
     uint32_t gain_hold;      /* S2_DEMOD_GAIN_HOLD: lock gain at gain_hold_db */
     int32_t  gain_hold_db;
@@ -461,8 +475,21 @@ static inline void s2_auto_fe_publish_telem(const struct s2_auto_fe *fe,
     tm->overruns     = overruns;
     tm->dsp_us       = dsp_us;
     tm->agc_updates  = fe->agc_updates;
-    tm->lna_switches = fe->agc_a2.lna_switches + fe->agc_a3.lna_switches;
+    tm->lna_switches = fe->agc_a0.lna_switches + fe->agc_a1.lna_switches +
+                       fe->agc_a2.lna_switches + fe->agc_a3.lna_switches;
     tm->chunks_sent  = chunks_sent;
+    tm->gain_a0      = fe->agc_a0.gain_db;
+    tm->gain_a1      = fe->agc_a1.gain_db;
+    tm->rms_a0       = fe->rms_a0;
+    tm->rms_a1       = fe->rms_a1;
+    tm->peak_a0      = fe->peak_a0;
+    tm->peak_a1      = fe->peak_a1;
+    tm->ant_mask     = fe->ant_mask;
+    tm->clip_mask    = fe->clip_mask;
+    tm->cp_build_us  = fe->cp_build_us;
+    tm->cp_builds    = fe->cp_builds;
+    tm->share_q8     = fe->share_q8;
+    tm->reserved_d1  = 0u;
     cm7_dsb();
 }
 
@@ -486,6 +513,7 @@ static inline void s2_auto_fe_init(struct s2_auto_fe *fe, uint32_t ant_mask)
     for (uint32_t i = 0u; i < sizeof(*fe); i++) p[i] = 0u;
 
     fe->ant_mask    = ant_mask ? ant_mask : 0x0cu;
+    fe->fmt_4x8b    = ((fe->ant_mask & 0x0fu) == 0x0fu) ? 1u : 0u;
     fe->f_adc_hz    = ((S2_REG32(S2_AFE_BASE + 0x120u) & 0xffu) == 0x21u) ? 221000000u : 247000000u;
     fe->use_dsp_nco = s2_amt_lite_active() ? 1u : 0u;
     fe->allow_acq   = 1u;
@@ -504,6 +532,10 @@ static inline void s2_auto_fe_init(struct s2_auto_fe *fe, uint32_t ant_mask)
     }
     if (g2 < S2_AGC_MIN_DB || g2 > S2_AGC_MAX_DB) g2 = 10;
     if (g3 < S2_AGC_MIN_DB || g3 > S2_AGC_MAX_DB) g3 = 10;
+    fe->agc_a0.gain_db  = g2;
+    fe->agc_a0.lna_high = (g2 >= S2_AGC_LNA_HI_MIN) ? 1u : 0u;
+    fe->agc_a1.gain_db  = g2;
+    fe->agc_a1.lna_high = (g2 >= S2_AGC_LNA_HI_MIN) ? 1u : 0u;
     fe->agc_a2.gain_db  = g2;
     fe->agc_a2.lna_high = (g2 >= S2_AGC_LNA_HI_MIN) ? 1u : 0u;
     fe->agc_a3.gain_db  = g3;
@@ -541,16 +573,142 @@ static inline void s2_auto_nco_apply_delta(struct s2_auto_fe *fe, int32_t delta_
     }
 }
 
-/* Measure ANT2 (W0) & ANT3 (W1) RMS, Peak, and over-threshold sample counts over 128 strided samples */
+static inline void s2_ring_read_iq(const volatile uint32_t *ring, uint32_t idx,
+                                   uint32_t fmt_4x8b, uint32_t ant,
+                                   int32_t *out_i, int32_t *out_q)
+{
+    if (fmt_4x8b) {
+        uint32_t w  = ring[(idx << 1) + (ant >> 1)];
+        uint32_t sh = (ant & 1u) << 4;
+        *out_i = (int32_t)(int8_t)((w >> sh) & 0xffu);
+        *out_q = (int32_t)(int8_t)((w >> (sh + 8u)) & 0xffu);
+    } else {
+        uint32_t w = ring[(idx << 1) + (ant & 1u)];
+        *out_i = (int32_t)(int16_t)(w & 0xffffu);
+        *out_q = (int32_t)(int16_t)(w >> 16);
+    }
+}
+
+/* Pick strongest non-clipped active antenna index (0..3 in 4x8b mode, 0..1 in 2x16b mode) */
+static inline uint32_t s2_auto_fe_best_ant(const struct s2_auto_fe *fe, uint32_t *out_rms)
+{
+    if (fe->fmt_4x8b) {
+        const uint32_t rms[4] = { fe->rms_a0, fe->rms_a1, fe->rms_a2, fe->rms_a3 };
+        uint32_t best = 0u, best_r = 0u;
+        int found_unclipped = 0;
+        for (uint32_t a = 0u; a < 4u; a++) {
+            if (fe->clip_mask & (1u << a)) continue;
+            if (!found_unclipped || rms[a] > best_r) {
+                best = a; best_r = rms[a]; found_unclipped = 1;
+            }
+        }
+        if (!found_unclipped) {
+            for (uint32_t a = 0u; a < 4u; a++) {
+                if (rms[a] > best_r) { best = a; best_r = rms[a]; }
+            }
+        }
+        if (out_rms) *out_rms = best_r;
+        return best;
+    }
+    uint32_t aw = 0u;
+    if ((fe->ant_mask & 0x0cu) == 0x08u) {
+        aw = 1u;
+    } else if ((fe->ant_mask & 0x0cu) == 0x0cu && fe->rms_a3 > fe->rms_a2) {
+        aw = 1u;
+    }
+    if (out_rms) *out_rms = (aw == 0u) ? fe->rms_a2 : fe->rms_a3;
+    return aw;
+}
+
+/* Per-antenna clipping exclusion with hysteresis:
+ * exclude when clip_pct >= 50% AND another active chain has >= 1/64 power (rms*8 >= max_rms);
+ * re-admit once clip_pct < 25%. Never excludes all active chains. */
+static inline void s2_auto_fe_update_clip_mask(struct s2_auto_fe *fe)
+{
+    const uint32_t na = fe->fmt_4x8b ? 4u : (((fe->ant_mask & 0x0cu) == 0x0cu) ? 2u : 1u);
+    if (na < 2u) { fe->clip_mask = 0u; return; }
+    uint32_t rms[4];
+    if (fe->fmt_4x8b) {
+        rms[0] = fe->rms_a0; rms[1] = fe->rms_a1; rms[2] = fe->rms_a2; rms[3] = fe->rms_a3;
+    } else {
+        rms[0] = fe->rms_a2; rms[1] = fe->rms_a3; rms[2] = 0u; rms[3] = 0u;
+    }
+    uint32_t max_rms = 0u;
+    for (uint32_t a = 0u; a < na; a++) {
+        if (rms[a] > max_rms) max_rms = rms[a];
+    }
+    uint32_t min_other = (max_rms + 7u) >> 3; /* sqrt(1/64) = 1/8 of max RMS */
+    uint32_t min_floor = fe->fmt_4x8b ? 4u : 32u;
+    if (min_other < min_floor) min_other = min_floor;
+
+    uint32_t mask = fe->clip_mask & ((1u << na) - 1u);
+    for (uint32_t a = 0u; a < na; a++) {
+        if (mask & (1u << a)) {
+            if (fe->clip_pct[a] < 25u) mask &= ~(1u << a);
+        } else if (fe->clip_pct[a] >= 50u) {
+            int have_other = 0;
+            for (uint32_t b = 0u; b < na; b++) {
+                if (b == a) continue;
+                if (fe->clip_pct[b] < 50u && rms[b] >= min_other) { have_other = 1; break; }
+            }
+            if (have_other) mask |= (1u << a);
+        }
+    }
+    if (mask == ((1u << na) - 1u)) mask = 0u;
+    fe->clip_mask = mask;
+}
+
+/* Measure 2-ant (2x16b) or 4-ant (4x8b) RMS, Peak, over-threshold counts, and clipping % over 128 samples */
 static inline void s2_auto_fe_measure_rms(struct s2_auto_fe *fe, uint32_t ring_base,
                                           uint32_t ring_mask, uint32_t start_samp, uint32_t n_samps)
 {
     const volatile uint32_t *ring = (const volatile uint32_t *)(uintptr_t)ring_base;
     uint32_t step = (n_samps >= 128u) ? (n_samps >> 7) : 1u;
+    uint32_t cnt = 0u;
+
+    if (fe->fmt_4x8b) {
+        uint64_t s2[4] = { 0ULL, 0ULL, 0ULL, 0ULL };
+        uint32_t pk[4] = { 0u, 0u, 0u, 0u };
+        uint32_t ov[4] = { 0u, 0u, 0u, 0u };
+        uint32_t cl[4] = { 0u, 0u, 0u, 0u };
+        for (uint32_t k = 0u; k < n_samps && cnt < 256u; k += step, cnt++) {
+            uint32_t idx = (start_samp + k) & ring_mask;
+            uint32_t w0  = ring[(idx << 1) + 0u];
+            uint32_t w1  = ring[(idx << 1) + 1u];
+            int32_t iv[4] = {
+                (int8_t)(w0 & 0xffu), (int8_t)((w0 >> 16) & 0xffu),
+                (int8_t)(w1 & 0xffu), (int8_t)((w1 >> 16) & 0xffu)
+            };
+            int32_t qv[4] = {
+                (int8_t)((w0 >> 8) & 0xffu), (int8_t)((w0 >> 24) & 0xffu),
+                (int8_t)((w1 >> 8) & 0xffu), (int8_t)((w1 >> 24) & 0xffu)
+            };
+            for (uint32_t a = 0u; a < 4u; a++) {
+                uint32_t ai = s2_abs32(iv[a]), aq = s2_abs32(qv[a]);
+                uint32_t m  = (ai > aq) ? ai : aq;
+                if (m > pk[a]) pk[a] = m;
+                if (m >= 121u) ov[a] += 1u + ((m >= 126u) ? 0x10000u : 0u);
+                if (m >= 124u) cl[a]++;
+                s2[a] += (uint64_t)(int64_t)(iv[a] * iv[a] + qv[a] * qv[a]);
+            }
+        }
+        if (cnt > 0u) {
+            fe->rms_a0 = s2_isqrt64(s2_udiv64(s2[0], (uint64_t)cnt));
+            fe->rms_a1 = s2_isqrt64(s2_udiv64(s2[1], (uint64_t)cnt));
+            fe->rms_a2 = s2_isqrt64(s2_udiv64(s2[2], (uint64_t)cnt));
+            fe->rms_a3 = s2_isqrt64(s2_udiv64(s2[3], (uint64_t)cnt));
+            for (uint32_t a = 0u; a < 4u; a++) fe->clip_pct[a] = (cl[a] * 100u) / cnt;
+        }
+        fe->peak_a0 = pk[0]; fe->peak_a1 = pk[1]; fe->peak_a2 = pk[2]; fe->peak_a3 = pk[3];
+        fe->over_a0 = ov[0]; fe->over_a1 = ov[1]; fe->over_a2 = ov[2]; fe->over_a3 = ov[3];
+        s2_auto_fe_update_clip_mask(fe);
+        return;
+    }
+
     uint64_t s2_a2 = 0ULL, s2_a3 = 0ULL;
     uint32_t pk_a2 = 0u, pk_a3 = 0u;
     uint32_t ov_a2 = 0u, ov_a3 = 0u;
-    uint32_t cnt = 0u;
+    uint32_t cl_a2 = 0u, cl_a3 = 0u;
 
     for (uint32_t k = 0u; k < n_samps && cnt < 256u; k += step, cnt++) {
         uint32_t idx = (start_samp + k) & ring_mask;
@@ -564,6 +722,7 @@ static inline void s2_auto_fe_measure_rms(struct s2_auto_fe *fe, uint32_t ring_b
         uint32_t m2 = (a2 > b2) ? a2 : b2;
         if (m2 > pk_a2) pk_a2 = m2;
         if (m2 >= S2_AGC_PANIC_PEAK) ov_a2 += 1u + ((m2 >= S2_AGC_PANIC_HARD) ? 0x10000u : 0u);
+        if (m2 >= 1800u) cl_a2++;
         s2_a2 += (uint64_t)(int64_t)(i2 * i2 + q2 * q2);
 
         int32_t i3 = (int16_t)(w1 & 0xffffu);
@@ -573,17 +732,25 @@ static inline void s2_auto_fe_measure_rms(struct s2_auto_fe *fe, uint32_t ring_b
         uint32_t m3 = (a3 > b3) ? a3 : b3;
         if (m3 > pk_a3) pk_a3 = m3;
         if (m3 >= S2_AGC_PANIC_PEAK) ov_a3 += 1u + ((m3 >= S2_AGC_PANIC_HARD) ? 0x10000u : 0u);
+        if (m3 >= 1800u) cl_a3++;
         s2_a3 += (uint64_t)(int64_t)(i3 * i3 + q3 * q3);
     }
 
     if (cnt > 0u) {
         fe->rms_a2  = s2_isqrt64(s2_udiv64(s2_a2, (uint64_t)cnt));
         fe->rms_a3  = s2_isqrt64(s2_udiv64(s2_a3, (uint64_t)cnt));
+        fe->clip_pct[0] = (cl_a2 * 100u) / cnt;
+        fe->clip_pct[1] = (cl_a3 * 100u) / cnt;
+        fe->clip_pct[2] = 0u;
+        fe->clip_pct[3] = 0u;
     }
+    fe->rms_a0  = 0u; fe->rms_a1  = 0u;
+    fe->peak_a0 = 0u; fe->peak_a1 = 0u;
     fe->peak_a2 = pk_a2;
     fe->peak_a3 = pk_a3;
     fe->over_a2 = ov_a2;
     fe->over_a3 = ov_a3;
+    s2_auto_fe_update_clip_mask(fe);
 }
 
 /*
@@ -599,13 +766,9 @@ static inline int s2_auto_cp_acquire(struct s2_auto_fe *fe, uint32_t ring_base,
 {
     s2_auto_fe_measure_rms(fe, ring_base, ring_mask, base_samp, 4u * S2_OFDM_TSYM);
 
-    /* Choose stronger active antenna (0=ANT2, 1=ANT3) */
-    uint32_t aw = 0u;
-    if ((fe->ant_mask & 0x0cu) == 0x08u) {
-        aw = 1u;
-    } else if ((fe->ant_mask & 0x0cu) == 0x0cu && fe->rms_a3 > fe->rms_a2) {
-        aw = 1u;
-    }
+    /* Choose strongest active non-clipped antenna */
+    uint32_t active_rms = 0u;
+    uint32_t aw = s2_auto_fe_best_ant(fe, &active_rms);
 
     for (uint32_t j = 0u; j < S2_OFDM_HALF_TSYM; j++) {
         g_s2_fe_fold_re[j] = 0;
@@ -620,10 +783,9 @@ static inline int s2_auto_cp_acquire(struct s2_auto_fe *fe, uint32_t ring_base,
             uint32_t m    = j << 1;
             uint32_t idx0 = (sbase + m) & ring_mask;
             uint32_t idx1 = (sbase + m + S2_OFDM_NFFT) & ring_mask;
-            uint32_t w0   = ring[(idx0 << 1) + aw];
-            uint32_t w1   = ring[(idx1 << 1) + aw];
-            int32_t a0 = (int16_t)(w0 & 0xffffu), b0 = (int16_t)(w0 >> 16);
-            int32_t a1 = (int16_t)(w1 & 0xffffu), b1 = (int16_t)(w1 >> 16);
+            int32_t a0, b0, a1, b1;
+            s2_ring_read_iq(ring, idx0, fe->fmt_4x8b, aw, &a0, &b0);
+            s2_ring_read_iq(ring, idx1, fe->fmt_4x8b, aw, &a1, &b1);
             g_s2_fe_fold_re[j] += (a0 * a1 + b0 * b1);
             g_s2_fe_fold_im[j] += (a0 * b1 - b0 * a1);
             g_s2_fe_fold_en[j] += (a0 * a0 + b0 * b0 + a1 * a1 + b1 * b1) >> 1;
@@ -664,8 +826,8 @@ static inline int s2_auto_cp_acquire(struct s2_auto_fe *fe, uint32_t ring_base,
     fe->cp_coh_q10 = coh_q10;
 
     /* Require coh in [540..960]/1024 (>7 sigma above noise, rejects 1000..1024 DC/stall transients!) */
-    uint32_t active_rms = (aw == 0u) ? fe->rms_a2 : fe->rms_a3;
-    if (coh_q10 >= 540u && coh_q10 <= 960u && active_rms >= 35u) {
+    uint32_t min_rms = fe->fmt_4x8b ? 4u : 35u;
+    if (coh_q10 >= 540u && coh_q10 <= 960u && active_rms >= min_rms) {
         uint32_t locked = (base_samp + best_off) & ring_mask;
         /* Sample fresh live RXDFE write pointer right AFTER acquire loop and advance `locked`
          * by exact multiples of T_SYM=1056 so lag stays cleanly <= 4 * T_SYM (zero overrun!). */
@@ -700,7 +862,7 @@ static inline int s2_auto_cp_acquire(struct s2_auto_fe *fe, uint32_t ring_base,
 
 /* Evaluate one CP correlation tap at `delta` (-6, 0, +6) across 4 symbols x 16 even CP taps */
 static inline void s2_cp_tap_corr(const volatile uint32_t *ring, uint32_t ring_mask,
-                                  uint32_t chunk_start, uint32_t aw, int32_t delta,
+                                  uint32_t chunk_start, uint32_t fmt_4x8b, uint32_t aw, int32_t delta,
                                   int64_t *out_re, int64_t *out_im, uint64_t *out_en)
 {
     int64_t sr = 0LL, si = 0LL;
@@ -710,10 +872,9 @@ static inline void s2_cp_tap_corr(const volatile uint32_t *ring, uint32_t ring_m
         for (uint32_t k = 0u; k < S2_OFDM_CP; k += 2u) {
             uint32_t idx0 = (sbase + k) & ring_mask;
             uint32_t idx1 = (sbase + k + S2_OFDM_NFFT) & ring_mask;
-            uint32_t w0   = ring[(idx0 << 1) + aw];
-            uint32_t w1   = ring[(idx1 << 1) + aw];
-            int32_t a0 = (int16_t)(w0 & 0xffffu), b0 = (int16_t)(w0 >> 16);
-            int32_t a1 = (int16_t)(w1 & 0xffffu), b1 = (int16_t)(w1 >> 16);
+            int32_t a0, b0, a1, b1;
+            s2_ring_read_iq(ring, idx0, fmt_4x8b, aw, &a0, &b0);
+            s2_ring_read_iq(ring, idx1, fmt_4x8b, aw, &a1, &b1);
             sr += (int64_t)(a0 * a1 + b0 * b1);
             si += (int64_t)(a0 * b1 - b0 * a1);
             se += (uint64_t)(int64_t)(a0 * a0 + b0 * b0 + a1 * a1 + b1 * b1) >> 1;
@@ -747,23 +908,42 @@ static inline void s2_auto_fe_tick(struct s2_auto_fe *fe, uint32_t ring_base, ui
 
     uint32_t rms_ctl = 0u, pk_ctl = 0u;
     uint32_t ov_lo = 0u, ov_hi = 0u;
-    if (fe->ant_mask & 0x04u) {
-        if (fe->rms_a2 > rms_ctl) rms_ctl = fe->rms_a2;
-        if (fe->peak_a2 > pk_ctl) pk_ctl  = fe->peak_a2;
-        if ((fe->over_a2 & 0xffffu) > ov_lo) ov_lo = fe->over_a2 & 0xffffu;
-        if ((fe->over_a2 >> 16) > ov_hi)     ov_hi = fe->over_a2 >> 16;
-    }
-    if (fe->ant_mask & 0x08u) {
-        if (fe->rms_a3 > rms_ctl) rms_ctl = fe->rms_a3;
-        if (fe->peak_a3 > pk_ctl) pk_ctl  = fe->peak_a3;
-        if ((fe->over_a3 & 0xffffu) > ov_lo) ov_lo = fe->over_a3 & 0xffffu;
-        if ((fe->over_a3 >> 16) > ov_hi)     ov_hi = fe->over_a3 >> 16;
+    if (fe->fmt_4x8b) {
+        const uint32_t rm[4] = { fe->rms_a0, fe->rms_a1, fe->rms_a2, fe->rms_a3 };
+        const uint32_t pk[4] = { fe->peak_a0, fe->peak_a1, fe->peak_a2, fe->peak_a3 };
+        const uint32_t ov[4] = { fe->over_a0, fe->over_a1, fe->over_a2, fe->over_a3 };
+        for (uint32_t a = 0u; a < 4u; a++) {
+            if (rm[a] > rms_ctl) rms_ctl = rm[a];
+            if (pk[a] > pk_ctl)  pk_ctl  = pk[a];
+            if ((ov[a] & 0xffffu) > ov_lo) ov_lo = ov[a] & 0xffffu;
+            if ((ov[a] >> 16) > ov_hi)     ov_hi = ov[a] >> 16;
+        }
+        /* Map int8 [24..32] LSB sweet spot (panic >= 121) onto existing 280 LSB / 1450 peak AGC curve */
+        rms_ctl *= 10u;
+        pk_ctl  *= 12u;
+    } else {
+        if (fe->ant_mask & 0x04u) {
+            if (fe->rms_a2 > rms_ctl) rms_ctl = fe->rms_a2;
+            if (fe->peak_a2 > pk_ctl) pk_ctl  = fe->peak_a2;
+            if ((fe->over_a2 & 0xffffu) > ov_lo) ov_lo = fe->over_a2 & 0xffffu;
+            if ((fe->over_a2 >> 16) > ov_hi)     ov_hi = fe->over_a2 >> 16;
+        }
+        if (fe->ant_mask & 0x08u) {
+            if (fe->rms_a3 > rms_ctl) rms_ctl = fe->rms_a3;
+            if (fe->peak_a3 > pk_ctl) pk_ctl  = fe->peak_a3;
+            if ((fe->over_a3 & 0xffffu) > ov_lo) ov_lo = fe->over_a3 & 0xffffu;
+            if ((fe->over_a3 >> 16) > ov_hi)     ov_hi = fe->over_a3 >> 16;
+        }
     }
     if (!fe->gain_hold) {
         int changed = fe->agc_peaks
                     ? s2_agc_ch_tick_peaks_dt(&fe->agc_a2, rms_ctl, ov_lo | (ov_hi << 16), dt)
                     : s2_agc_ch_tick_dt(&fe->agc_a2, rms_ctl, pk_ctl, dt);
         if (changed) {
+            fe->agc_a0.gain_db  = fe->agc_a2.gain_db;
+            fe->agc_a0.lna_high = fe->agc_a2.lna_high;
+            fe->agc_a1.gain_db  = fe->agc_a2.gain_db;
+            fe->agc_a1.lna_high = fe->agc_a2.lna_high;
             fe->agc_a3.gain_db  = fe->agc_a2.gain_db;
             fe->agc_a3.lna_high = fe->agc_a2.lna_high;
             s2_auto_apply_gain(fe->ant_mask, fe->agc_a2.gain_db);
@@ -771,18 +951,14 @@ static inline void s2_auto_fe_tick(struct s2_auto_fe *fe, uint32_t ring_base, ui
         }
     }
 
-    /* 2. Early (-4) / On-Time (0) / Late (+4) CP timing & fine-CFO tracker on stronger active antenna */
-    uint32_t aw = 0u;
-    if ((fe->ant_mask & 0x0cu) == 0x08u) {
-        aw = 1u;
-    } else if ((fe->ant_mask & 0x0cu) == 0x0cu && fe->rms_a3 > fe->rms_a2) {
-        aw = 1u;
-    }
+    /* 2. Early (-6) / On-Time (0) / Late (+6) CP timing & fine-CFO tracker on strongest active antenna */
+    uint32_t active_rms = 0u;
+    uint32_t aw = s2_auto_fe_best_ant(fe, &active_rms);
 
     const volatile uint32_t *ring = (const volatile uint32_t *)(uintptr_t)ring_base;
     int64_t  on_re = 0LL, on_im = 0LL;
     uint64_t on_en = 1ULL;
-    s2_cp_tap_corr(ring, ring_mask, chunk_start_samp, aw, 0, &on_re, &on_im, &on_en);
+    s2_cp_tap_corr(ring, ring_mask, chunk_start_samp, fe->fmt_4x8b, aw, 0, &on_re, &on_im, &on_en);
 
     /* Scale down before squaring so on_re^2 + on_im^2 never overflows uint64_t */
     int64_t  sr = on_re >> 4, si = on_im >> 4;
@@ -796,8 +972,8 @@ static inline void s2_auto_fe_tick(struct s2_auto_fe *fe, uint32_t ring_base, ui
 
     if (fe->slip_cd > 0u) fe->slip_cd = (fe->slip_cd > dt) ? (fe->slip_cd - dt) : 0u;
 
-    uint32_t active_rms = (aw == 0u) ? fe->rms_a2 : fe->rms_a3;
-    if (coh_q10 >= S2_CP_COH_LOCK_Q10 && coh_q10 <= 960u && active_rms >= 35u) {
+    uint32_t min_rms = fe->fmt_4x8b ? 4u : 35u;
+    if (coh_q10 >= S2_CP_COH_LOCK_Q10 && coh_q10 <= 960u && active_rms >= min_rms) {
         fe->loss_ticks = 0u;
         if (fe->state != 2u) {
             fe->lock_ticks++;
@@ -814,8 +990,8 @@ static inline void s2_auto_fe_tick(struct s2_auto_fe *fe, uint32_t ring_base, ui
          * 20 ms cooldown) — rejects indoor multipath CP asymmetry -> smooth unidirectional crystal tracking! */
         int64_t  er = 0LL, ei = 0LL, lr = 0LL, li = 0LL;
         uint64_t ee = 1ULL, le = 1ULL;
-        s2_cp_tap_corr(ring, ring_mask, chunk_start_samp, aw, -6, &er, &ei, &ee);
-        s2_cp_tap_corr(ring, ring_mask, chunk_start_samp, aw, +6, &lr, &li, &le);
+        s2_cp_tap_corr(ring, ring_mask, chunk_start_samp, fe->fmt_4x8b, aw, -6, &er, &ei, &ee);
+        s2_cp_tap_corr(ring, ring_mask, chunk_start_samp, fe->fmt_4x8b, aw, +6, &lr, &li, &le);
 
         er >>= 4; ei >>= 4; lr >>= 4; li >>= 4;
         uint64_t m2_e = (uint64_t)(er * er + ei * ei);
@@ -874,7 +1050,7 @@ static inline void s2_auto_fe_tick(struct s2_auto_fe *fe, uint32_t ring_base, ui
         }
         /* Automatic re-acquire while in ACQ if RF energy is present (only when caller allows
          * rd_samp snap, avoiding 180 us spikes while demod is locked!) */
-        if (fe->allow_acq && fe->state == 1u && active_rms >= 35u && fe->acq_cd == 0u) {
+        if (fe->allow_acq && fe->state == 1u && active_rms >= min_rms && fe->acq_cd == 0u) {
             (void)s2_auto_cp_acquire(fe, ring_base, ring_mask, chunk_start_samp, rd_samp, wr_samp);
             fe->acq_cd = 64u; /* at most once every 80 ms while searching (0 overruns!) */
         }

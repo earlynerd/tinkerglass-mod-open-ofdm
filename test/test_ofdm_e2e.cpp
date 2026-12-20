@@ -13,6 +13,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <random>
 #include <string>
 #include <vector>
@@ -27,6 +28,7 @@ extern "C" {
 #include "upscale.h"
 }
 #include "../hook/s2/s2_ofdm_demod.h"
+#include "../hook/s2/s2_cp_mrc.h"
 
 #ifndef M_PI
 #define M_PI 3.14159265358979323846
@@ -200,6 +202,8 @@ static int run_sparrow2_phase_c_test(const char *label, const ofdm_mode_t &tx_mo
 
     std::vector<int16_t> iq27;
     resample_40_to_2700_hq(iq40, iq27);
+    iq40.clear();
+    iq40.shrink_to_fit();
     const size_t n27 = iq27.size() / 2;
 
     double rms_acc = 0.0;
@@ -355,11 +359,274 @@ static int run_sparrow2_phase_c_test(const char *label, const ofdm_mode_t &tx_mo
     return pass ? 0 : 1;
 }
 
+/* Phase D Stage D1 end-to-end test: 4-antenna 8-bit 27.000 MS/s multipath TX ->
+ * Sparrow2 AP (s2_ofdm_demod.h) + CP async Viterbi MRC (s2_cp_mrc.h) + Q15 4-ant MRC +
+ * s2_csi_snap verification -> host ofdm_frontend_push_s2_pkt() -> NV12/RGBX QA. */
+static int run_sparrow2_phase_d_4ant_test(const char *label, const ofdm_mode_t &tx_mode,
+                                          ofdm_band_t band, uint8_t exp_status, double cfo_hz,
+                                          bool clip_ant0) {
+    ofdm_tx::Options opt;
+    opt.mode = &tx_mode;
+    opt.offset_hz = cfo_hz;
+    opt.status = exp_status;
+    ofdm_tx::Transmitter tx(opt);
+
+    const size_t n40 = 10000000;
+    std::vector<int16_t> iq40(n40 * 2);
+    tx.next(iq40.data(), nullptr, n40);
+
+    std::vector<int16_t> iq27;
+    resample_40_to_2700_hq(iq40, iq27);
+    iq40.clear();
+    iq40.shrink_to_fit();
+    const size_t n27 = iq27.size() / 2;
+
+    double rms_acc = 0.0;
+    for (size_t i = 0; i < n27; i += 8) {
+        double r = double(iq27[2 * i]), q = double(iq27[2 * i + 1]);
+        rms_acc += r * r + q * q;
+    }
+    /* Scale to 8-bit RXDFE operating point (~26 LSB RMS -> << 4 gives ~416 LSB into FFT) */
+    const double sc = 26.0 / std::sqrt(rms_acc / double(n27 / 8) + 1e-9);
+
+    /* 4 distinct 2-tap multipath channels (different gains, carrier phases, and echo delays/notches) */
+    const double g0[4]   = { 1.00 * sc, 0.85 * sc, 0.92 * sc, 0.78 * sc };
+    const double ph0[4]  = { 0.00,      1.42,     -2.15,      0.68 };
+    const double g1[4]   = { 0.45 * sc, 0.55 * sc, 0.40 * sc, 0.50 * sc };
+    const double ph1[4]  = { 2.10,     -0.95,      1.15,     -2.40 };
+    const int    tap1[4] = { 3,         5,         2,         6 };
+    double c0r[4], c0i[4], c1r[4], c1i[4];
+    for (int a = 0; a < 4; a++) {
+        c0r[a] = g0[a] * std::cos(ph0[a]); c0i[a] = g0[a] * std::sin(ph0[a]);
+        c1r[a] = g1[a] * std::cos(ph1[a]); c1i[a] = g1[a] * std::sin(ph1[a]);
+    }
+
+    std::mt19937 rng(clip_ant0 ? 9442u : 9441u);
+    std::normal_distribution<double> awgn(0.0, 0.9);
+    std::vector<int8_t> ant_iq8(n27 * 8u);
+    for (size_t i = 0; i < n27; i++) {
+        double r0 = double(iq27[2 * i]), q0 = double(iq27[2 * i + 1]);
+        for (int a = 0; a < 4; a++) {
+            size_t i1 = (i >= size_t(tap1[a])) ? (i - size_t(tap1[a])) : 0u;
+            double r1 = double(iq27[2 * i1]), q1 = double(iq27[2 * i1 + 1]);
+            double xr = r0 * c0r[a] - q0 * c0i[a] + r1 * c1r[a] - q1 * c1i[a] + awgn(rng);
+            double xi = r0 * c0i[a] + q0 * c0r[a] + r1 * c1i[a] + q1 * c1r[a] + awgn(rng);
+            if (clip_ant0 && a == 0) {
+                /* Severely overloaded / clipping antenna 0 (hard-rail +-127) */
+                xr *= 12.0;
+                xi *= 12.0;
+            }
+            ant_iq8[i * 8u + 2 * a + 0] = int8_t(std::clamp(std::lround(xr), -127L, 127L));
+            ant_iq8[i * 8u + 2 * a + 1] = int8_t(std::clamp(std::lround(xi), -127L, 127L));
+        }
+    }
+    iq27.clear();
+    iq27.shrink_to_fit();
+
+    const int acq_ant = clip_ant0 ? 1 : 0;
+    const double fs = 27000000.0;
+    double best_m = -1.0;
+    int best_off = 0;
+    std::complex<double> best_c(0.0, 0.0);
+    for (int off = 0; off < OFDM_T; off += 2) {
+        std::complex<double> acc(0.0, 0.0);
+        for (int sym = 0; sym < 8; sym++) {
+            size_t b = size_t(sym * OFDM_T + off);
+            for (int k = 0; k < OFDM_CP; k++) {
+                std::complex<double> x0(ant_iq8[(b + k) * 8u + 2 * acq_ant], ant_iq8[(b + k) * 8u + 2 * acq_ant + 1]);
+                std::complex<double> x1(ant_iq8[(b + k + OFDM_N) * 8u + 2 * acq_ant], ant_iq8[(b + k + OFDM_N) * 8u + 2 * acq_ant + 1]);
+                acc += std::conj(x0) * x1;
+            }
+        }
+        if (std::abs(acc) > best_m) { best_m = std::abs(acc); best_off = off; best_c = acc; }
+    }
+    const double cfo_est = std::atan2(best_c.imag(), best_c.real()) * fs / (2.0 * M_PI * double(OFDM_N));
+    const double w_nco = -2.0 * M_PI * cfo_est / fs;
+
+    struct s2_ofdm_demod dem;
+    s2_ofdm_demod_init(&dem, 4);
+    dem.clip_mask = clip_ant0 ? 0x1u : 0x0u;
+
+    auto cp_eng_ptr = std::make_unique<struct s2_cp_mrc_engine>();
+    struct s2_cp_mrc_engine &cp_eng = *cp_eng_ptr;
+    struct s2_csi_snap csi_snap;
+    std::memset(&csi_snap, 0, sizeof csi_snap);
+    uint32_t csi_w_gen = 0u;
+
+    int16_t w4_q15[4 * 2048] = {};
+    int16_t y4[4][2048], z_mrc[2048];
+    uint8_t gpre_sym[4 * S2_DEM_GPRE_ANT_OFF] = {};
+    int16_t z_post[S2_OFDM_GATHER_POST_N * 2];
+    uint32_t tbl_full[S2_OFDM_GATHER_PRE_FULL_N];
+    uint32_t tbl_fast[4][S2_OFDM_GATHER_PRE_FAST_N];
+    uint32_t tbl_post[S2_OFDM_GATHER_POST_N];
+    uint8_t  post_half[S2_OFDM_POST_DATA_N];
+    float xr[1024], xi[1024], yr[1024], yi[1024];
+
+    ofdm_frontend_t *fe = ofdm_frontend_create(band);
+    if (!fe) return 1;
+    CheckCtx ctx;
+    ofdm_frontend_set_row_cb(fe, on_row_check, &ctx);
+
+    auto q16_shl3 = [](float v) -> int16_t {
+        float s = v / 8.0f;
+        if (s > 32767.0f) s = 32767.0f;
+        if (s < -32768.0f) s = -32768.0f;
+        return int16_t(std::lrintf(s));
+    };
+
+    std::vector<int16_t> probe_ffts;
+    probe_ffts.reserve(16u * 2048u);
+    size_t pos = size_t(best_off);
+    uint32_t syms_out = 0u;
+    int cp_ready = 0;
+
+    while (pos + size_t(OFDM_T + 16) <= n27) {
+        size_t base = pos + size_t(OFDM_CP - 8);
+        for (int a = 0; a < 4; a++) {
+            for (int k = 0; k < 1024; k++) {
+                size_t idx = base + size_t(k);
+                /* Exact OP_OFDM_UNPACK_4ANT(shift=4) equivalent */
+                double di = double(int(ant_iq8[idx * 8u + 2 * a]) << 4);
+                double dq = double(int(ant_iq8[idx * 8u + 2 * a + 1]) << 4);
+                double ang = w_nco * double(idx);
+                double cs = std::cos(ang), sn = std::sin(ang);
+                xr[k] = float(di * cs - dq * sn);
+                xi[k] = float(di * sn + dq * cs);
+            }
+            test_fft1024(xr, xi, yr, yi);
+            for (int k = 0; k < 1024; k++) { y4[a][2 * k] = q16_shl3(yr[k]); y4[a][2 * k + 1] = q16_shl3(yi[k]); }
+        }
+        if (!dem.locked) {
+            probe_ffts.insert(probe_ffts.end(), y4[acq_ant], y4[acq_ant] + 2048);
+            if (probe_ffts.size() >= 16u * 2048u) {
+                (void)s2_ofdm_demod_detect_shift(&dem, probe_ffts.data(), 16u);
+                s2_ofdm_demod_build_gather_tables(&dem, tbl_full, tbl_fast, tbl_post, post_half);
+                s2_cp_mrc_engine_reset(&cp_eng, 4u, dem.sh, dem.track, dem.slip, dem.level);
+                cp_ready = 1;
+            }
+            pos += size_t(OFDM_T);
+            continue;
+        }
+
+        int use_full = 1;
+        uint8_t pred_ph = 0u;
+        s2_ofdm_demod_predict_gather(&dem, 0u, &use_full, &pred_ph);
+        const uint32_t *gtbl = use_full ? tbl_full : tbl_fast[pred_ph];
+        uint32_t gcnt = use_full ? S2_OFDM_GATHER_PRE_FULL_N : S2_OFDM_GATHER_PRE_FAST_N;
+        const int16_t *g_ptrs[4];
+        for (int a = 0; a < 4; a++) {
+            int16_t *ga = reinterpret_cast<int16_t *>(gpre_sym + size_t(a) * S2_DEM_GPRE_ANT_OFF);
+            s2_ofdm_gather_emu(y4[a], ga, gtbl, gcnt);
+            g_ptrs[a] = ga;
+        }
+
+        float c = 0.0f, g = 0.0f, bpwr = 0.0f;
+        int good = 0, need_w = 0, slip_req = 0;
+        uint8_t ph = 0u;
+        uint32_t sym_idx = 0u;
+        s2_ofdm_demod_pre_mrc_gathered_n(&dem, g_ptrs, use_full, pred_ph, 1,
+                                         &c, &g, &good, &ph, &bpwr, &need_w, &slip_req, &sym_idx);
+
+        if (cp_ready) {
+            uint32_t si_arr[4] = { sym_idx, 0u, 0u, 0u };
+            uint8_t  uf_arr[4] = { uint8_t(use_full), 0u, 0u, 0u };
+            uint8_t  pp_arr[4] = { pred_ph, 0u, 0u, 0u };
+            uint8_t  ph_arr[4] = { ph, 0u, 0u, 0u };
+            float    c_arr[4]  = { c, 0.0f, 0.0f, 0.0f };
+            float    g_arr[4]  = { g, 0.0f, 0.0f, 0.0f };
+            s2_cp_mrc_engine_ingest_bank(&cp_eng, gpre_sym, 1u, si_arr, uf_arr, pp_arr, ph_arr, c_arr, g_arr);
+            if (need_w) {
+                s2_cp_mrc_engine_build_weights(&cp_eng, 0, g, dem.clip_mask, dem.noise,
+                                               dem.pref_re, dem.pref_im, w4_q15, nullptr, nullptr);
+                dem.g_baked = cp_eng.g_baked;
+                dem.weights_valid = 1;
+                if (dem.pow_avg > 1.0f && cp_eng.last_w_ratio > 0.0f) {
+                    dem.pow_avg *= cp_eng.last_w_ratio * cp_eng.last_w_ratio;
+                }
+                csi_w_gen++;
+                const int32_t  g_db[4] = { 12, 12, 12, 12 };
+                const uint32_t r_u[4]  = { 26u, 26u, 26u, 26u };
+                s2_cp_mrc_write_csi_snap(&csi_snap, &cp_eng, csi_w_gen, sym_idx,
+                                         5917000u, int32_t(std::lround(cfo_est)), dem.clip_mask,
+                                         g_db, dem.noise, r_u);
+            }
+        }
+
+        /* Exact OP_OFDM_MRC4_COMBINE bit-exact emulation */
+        for (int k = 0; k < 1024; k++) {
+            int32_t zr = 0, zi = 0;
+            for (int a = 0; a < 4; a++) {
+                int32_t wr = w4_q15[a * 2048 + 2 * k],     wi = w4_q15[a * 2048 + 2 * k + 1];
+                int32_t yr_k = y4[a][2 * k],               yi_k = y4[a][2 * k + 1];
+                int32_t pr = (wr * yr_k + wi * yi_k) >> 15;
+                int32_t pi = (wr * yi_k - wi * yr_k) >> 15;
+                if (pr > 32767) pr = 32767; else if (pr < -32768) pr = -32768;
+                if (pi > 32767) pi = 32767; else if (pi < -32768) pi = -32768;
+                zr += pr;
+                zi += pi;
+                if (zr > 32767) zr = 32767; else if (zr < -32768) zr = -32768;
+                if (zi > 32767) zi = 32767; else if (zi < -32768) zi = -32768;
+            }
+            z_mrc[2 * k]     = int16_t(zr);
+            z_mrc[2 * k + 1] = int16_t(zi);
+        }
+        s2_ofdm_gather_emu(z_mrc, z_post, tbl_post, S2_OFDM_GATHER_POST_N);
+
+        struct s2_ofdm_sym_pkt pkt;
+        struct s2_ofdm_rot_slice_params rsp;
+        std::memset(&pkt, 0, sizeof pkt);
+        std::memset(&rsp, 0, sizeof rsp);
+        s2_ofdm_demod_prep_slice_dg(&dem, z_post, post_half, c, g - dem.g_baked,
+                                    good, ph, bpwr, sym_idx, &pkt, &rsp);
+        s2_ofdm_rot_slice_emu(z_mrc, &rsp, pkt.nib);
+
+        if (sym_idx >= 8u) {
+            ofdm_frontend_push_s2_pkt(fe, pkt.sym_idx, pkt.ph, pkt.flags, pkt.inner_q15, pkt.evm_q15,
+                                      pkt.band_pwr, pkt.dl_iq, pkt.nib, on_frame_check, &ctx);
+            syms_out++;
+        }
+        pos += size_t(OFDM_T);
+        if (slip_req != 0) {
+            s2_ofdm_demod_shift_ref(&dem, slip_req);
+            s2_cp_mrc_engine_shift_ref(&cp_eng, slip_req);
+            if (slip_req < 0 && pos >= size_t(-slip_req)) pos -= size_t(-slip_req);
+            else if (slip_req > 0) pos += size_t(slip_req);
+        }
+    }
+
+    ofdm_status_t st;
+    ofdm_frontend_status(fe, &st);
+    const ofdm_osd_t *osd = ofdm_frontend_osd(fe);
+
+    int w0_nonzero = 0;
+    for (int k = 0; k < 2048; k++) if (w4_q15[k] != 0) w0_nonzero++;
+    const bool csi_ok = (csi_snap.magic == S2_CSI_SNAP_MAGIC && csi_snap.gen_start == csi_w_gen &&
+                         csi_snap.gen_end == csi_w_gen && csi_w_gen > 0u && csi_snap.ants == 4u &&
+                         csi_snap.clip_mask == (clip_ant0 ? 0x1u : 0x0u) && csi_snap.h_scale > 0.0f);
+    const bool clip_ok = !clip_ant0 || (cp_eng.used_mask == 0x0eu && cp_eng.share[0] == 0.0f && w0_nonzero == 0);
+    const bool pass = st.locked && st.dropped == 0u &&
+                      ctx.frames >= 5 && ctx.bar_checks_ok == ctx.frames && ctx.row_mismatches == 0 &&
+                      st.evm_db <= -20.0 && osd->have_status && osd->status[0] == exp_status &&
+                      csi_ok && clip_ok;
+    std::printf("[%s] syms=%u sh=%d locked=%d mode=%s frames=%llu dropped=%llu evm=%.1fdB "
+                "used=0x%x share=%.2f/%.2f/%.2f/%.2f csi_gen=%u bar_ok=%d/%d row_mis=%d %s\n",
+                label, syms_out, dem.sh, st.locked, st.mode ? st.mode->name : "?",
+                (unsigned long long)st.frames, (unsigned long long)st.dropped, st.evm_db,
+                cp_eng.used_mask, cp_eng.share[0], cp_eng.share[1], cp_eng.share[2], cp_eng.share[3],
+                csi_snap.w_gen, ctx.bar_checks_ok, ctx.frames, ctx.row_mismatches, pass ? "ok" : "FAIL");
+    ofdm_frontend_destroy(fe);
+    return pass ? 0 : 1;
+}
+
 int main(void) {
+    std::setvbuf(stdout, nullptr, _IONBF, 0);
     ofdm_blocks_init();
     int fail = check_channels();
     fail |= run_sparrow2_phase_c_test("Sparrow2 Phase C 2-Ant MRC 720p60", OFDM_MODE_720P60, OFDM_BAND_WIDE, 0x99, -15500.0);
     fail |= run_sparrow2_phase_c_test("Sparrow2 Phase C 2-Ant MRC 540p90", OFDM_MODE_540P90, OFDM_BAND_WIDE, 0xEE,  +8200.0);
+    fail |= run_sparrow2_phase_d_4ant_test("Sparrow2 Phase D 4-Ant 8b MRC 720p60", OFDM_MODE_720P60, OFDM_BAND_WIDE, 0xAA, -11200.0, false);
+    fail |= run_sparrow2_phase_d_4ant_test("Sparrow2 Phase D 4-Ant Clip Exclude ", OFDM_MODE_720P60, OFDM_BAND_WIDE, 0x99,  +6400.0, true);
 
     {
         const uint32_t W = 1280u, H = 720u;

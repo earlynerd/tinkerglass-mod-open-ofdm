@@ -11,9 +11,11 @@ ENTRY(Reset_Handler)
 
 MEMORY
 {
-    ITCM    (rx)  : ORIGIN = 0x00000000, LENGTH = 0x0006e000
-    MAILBOX (rw)  : ORIGIN = 0x20000000, LENGTH = 0x00000100
-    DTCM    (rwx) : ORIGIN = 0x20000100, LENGTH = 0x0006dd50
+    ITCM     (rx)  : ORIGIN = 0x00000000, LENGTH = 0x0006e000
+    MAILBOX  (rw)  : ORIGIN = 0x20000000, LENGTH = 0x00000100
+    MRC_CTRL (rw)  : ORIGIN = 0x20000100, LENGTH = 0x00000f00
+    CSI_SNAP (rw)  : ORIGIN = 0x20001000, LENGTH = 0x00001000
+    DTCM     (rwx) : ORIGIN = 0x20002000, LENGTH = 0x0006be50
 }
 
 __stack_top = ORIGIN(DTCM) + LENGTH(DTCM);
@@ -33,6 +35,16 @@ SECTIONS
     {
         KEEP(*(.mailbox))
     } > MAILBOX
+
+    .mrc_ctrl (NOLOAD) : ALIGN(4)
+    {
+        KEEP(*(.mrc_ctrl))
+    } > MRC_CTRL
+
+    .csi_snap (NOLOAD) : ALIGN(4)
+    {
+        KEEP(*(.csi_snap))
+    } > CSI_SNAP
 
     .bss (NOLOAD) : ALIGN(4)
     {

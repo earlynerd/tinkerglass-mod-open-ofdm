@@ -27,7 +27,7 @@
     "adds an OPENOFDM row to the stock Select Aircraft menu, which opens the channel list",
     "adds an OpenOFDM channel selector to the tinkerglass console's Apps and a status row on Home"
   ],
-  "assets": ["assets/icon.rgba", "assets/dsp_boot.bin", "assets/dsp_rpc.bin", "assets/ap_ofdm.bin"],
+  "assets": ["assets/icon.rgba", "assets/dsp_boot.bin", "assets/dsp_rpc.bin", "assets/ap_ofdm.bin", "assets/cp_ofdm.bin"],
   "build": {
     "preload": { "src": ["entry.c", "clip_poll.c", "stock_ui.c", "aircraft.c", "record.c"] },
     "bins": {
@@ -39,7 +39,6 @@
       }
     },
     "images": {
-      "cp_ofdm.bin": { "src": "hook/cp_ofdm.c", "ld": "hook/cp_ofdm.ld", "max": 32768 },
       "l1c_ofdm.bin": { "src": "hook/l1c_ofdm.c", "ld": "hook/l1c_ofdm.ld", "max": 65536 }
     }
   },

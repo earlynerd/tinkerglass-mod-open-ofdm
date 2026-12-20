@@ -244,10 +244,13 @@ static inline int16_t s2_clamp_i16(int32_t v)
 #endif
 }
 
-/* ---- Demodulator state (~28 KiB total — fits comfortably in AP DTCM BSS) ---- */
+/* ---- Demodulator state (~29 KiB total — fits comfortably in AP DTCM BSS) ---- */
+
+#define S2_DEMOD_MAX_ANTS   4
+#define S2_DEMOD_MOVE_MAX   6.0f  /* Stage D0.4 verified gap guard: |delta| > 6.0 samps -> CP re-anchor */
 
 struct s2_ofdm_demod {
-    int32_t  ants;                      /* 1 or 2 */
+    int32_t  ants;                      /* 1, 2, or 4 */
     int32_t  sh;                        /* integer FFT bin shift (typically -1) */
     int32_t  locked;
     int32_t  have_ref;
@@ -255,12 +258,15 @@ struct s2_ofdm_demod {
     uint32_t bad_streak;
     uint32_t weights_valid;
     uint32_t need_lock_flag;
+    uint32_t clip_mask;                 /* 4-bit clipping-excluded antenna mask (from AP auto_fe) */
+    uint32_t inv_pp_mask;               /* active_mask for which inv_pp[] is currently cached */
+    uint32_t timing_jump_req;           /* 1 when |delta| > S2_DEMOD_MOVE_MAX -> AP triggers CP re-anchor */
 
-    /* Per-antenna continual pilot phase reference (24 bins) & DC-hole noise variance */
-    float    pref_re[2][24];
-    float    pref_im[2][24];
-    float    inv_pp[24];                /* cached 1 / (|pref0|^2 + |pref1|^2 + 1e-30) */
-    float    noise[2];
+    /* Per-antenna continual pilot phase reference (24 bins) & DC-hole noise variance (up to 4 ants!) */
+    float    pref_re[S2_DEMOD_MAX_ANTS][24];
+    float    pref_im[S2_DEMOD_MAX_ANTS][24];
+    float    inv_pp[24];                /* cached 1 / (sum_a |pref[a]|^2 + 1e-30) */
+    float    noise[S2_DEMOD_MAX_ANTS];
 
     /* Scattered-pilot phase voter & 16-symbol sliding window comb accumulator (112 bins) */
     float    ph_votes[4];
@@ -372,12 +378,11 @@ static inline void s2_ofdm_demod_init(struct s2_ofdm_demod *d, int ants)
     uint8_t *p = (uint8_t *)d;
     for (uint32_t i = 0u; i < sizeof(*d); i++) p[i] = 0u;
 
-    d->ants        = (ants == 2) ? 2 : 1;
+    d->ants        = (ants == 4) ? 4 : ((ants == 2) ? 2 : 1);
     d->sh          = -1;
-    d->w_share0    = (d->ants == 2) ? 0.5f : 1.0f;
+    d->w_share0    = 1.0f / (float)d->ants;
     d->w_agree_coh = 1.0f;
-    d->noise[0]    = -1.0f;
-    d->noise[1]    = -1.0f;
+    for (int a = 0; a < S2_DEMOD_MAX_ANTS; a++) d->noise[a] = -1.0f;
     d->evm_avg     = -1.0f;
 
     for (int i = 0; i < 24; i++) {
@@ -416,9 +421,9 @@ static inline void s2_ofdm_demod_relock(struct s2_ofdm_demod *d)
     d->g_frame        = 0.0f;
     d->sym_t_acc      = 0.0f;
     d->drift          = 0.0f;
-    d->cfo_hz         = 0.0f;
-    d->noise[0]       = -1.0f;
-    d->noise[1]       = -1.0f;
+    d->cfo_hz          = 0.0f;
+    d->timing_jump_req = 0u;
+    for (int a = 0; a < S2_DEMOD_MAX_ANTS; a++) d->noise[a] = -1.0f;
     for (int o = 0; o < 4; o++) d->ph_votes[o] = 0.0f;
     for (int n = 0; n < 112; n++) {
         d->h2_re[0][n] = 0.0f; d->h2_im[0][n] = 0.0f;
@@ -440,18 +445,16 @@ static S2_DEMOD_NOINLINE void s2_ofdm_demod_shift_ref(struct s2_ofdm_demod *d, i
 {
     if (!d->have_ref || delta_samps == 0) return;
     const float omega = (float)delta_samps * (6.283185307f / 1024.0f);
-    const int   two   = (d->ants == 2);
+    const int   na    = d->ants;
+    const int   two   = (na == 2);
 
     for (int i = 0; i < 24; i++) {
         float sn, cs;
         s2_sincosf_fast(omega * (float)k_s2_ofdm_pilots[i], &sn, &cs);
-        float pr = d->pref_re[0][i], pi = d->pref_im[0][i];
-        d->pref_re[0][i] = pr * cs - pi * sn;
-        d->pref_im[0][i] = pr * sn + pi * cs;
-        if (two) {
-            float qr = d->pref_re[1][i], qi = d->pref_im[1][i];
-            d->pref_re[1][i] = qr * cs - qi * sn;
-            d->pref_im[1][i] = qr * sn + qi * cs;
+        for (int a = 0; a < na; a++) {
+            float pr = d->pref_re[a][i], pi = d->pref_im[a][i];
+            d->pref_re[a][i] = pr * cs - pi * sn;
+            d->pref_im[a][i] = pr * sn + pi * cs;
         }
     }
 
@@ -1436,7 +1439,8 @@ static S2_DEMOD_NOINLINE void s2_ofdm_demod_post_mrc_slice(struct s2_ofdm_demod 
     pkt->magic     = S2_OFDM_SYM_PKT_MAGIC;
     pkt->ph        = ph;
     pkt->flags     = (uint8_t)((good ? S2_OFDM_SYM_FLAG_GOOD : 0u) |
-                               ((d->ants == 2) ? S2_OFDM_SYM_FLAG_2ANT_MRC : 0u) |
+                               ((d->ants >= 2) ? S2_OFDM_SYM_FLAG_2ANT_MRC : 0u) |
+                               ((d->ants == 4) ? S2_OFDM_SYM_FLAG_4ANT_MRC : 0u) |
                                (d->need_lock_flag ? S2_OFDM_SYM_FLAG_LOCK_RESET : 0u));
     d->need_lock_flag = 0u;
     pkt->sym_idx   = sym_idx;
@@ -1632,105 +1636,117 @@ static S2_DEMOD_NOINLINE void s2_ofdm_pil_derot_exact(const float *ur, const flo
 }
 
 /*
- * Fast Step 1 (per symbol, BEFORE CEVA-XC MRC): identical math to `s2_ofdm_demod_pre_mrc`,
- * reading ONLY contiguous CEVA-XC gathered buffers `g0` (64 or 148 bins) and `g1`.
+ * Generalized 1/2/4-antenna Step 1 (per symbol, BEFORE CEVA-XC MRC):
+ *   - Reads contiguous CEVA-XC gathered buffers `g_ptrs[0..ants-1]` (64 or 148 bins each)
+ *   - Clipping-aware continual-pilot phase & slope regression (ignores clipped chains if others active)
+ *   - Stage D0.4 MOVE_MAX = 6.0 timing-jump guard -> sets `d->timing_jump_req = 1` for CP re-anchor
+ *   - When `skip_comb_ring != 0` (CP async MRC offload active), skips local `sq_re/im` ring writes!
  */
-static S2_DEMOD_NOINLINE void s2_ofdm_demod_pre_mrc_gathered(struct s2_ofdm_demod *d,
-                                                            const int16_t *g0, const int16_t *g1,
-                                                            int gathered_full, uint8_t gathered_ph,
-                                                            float *out_c, float *out_g, int *out_good,
-                                                            uint8_t *out_ph, float *out_bpwr,
-                                                            int *out_need_w_upd, int *out_slip,
-                                                            uint32_t *out_sym_idx)
+static S2_DEMOD_NOINLINE void s2_ofdm_demod_pre_mrc_gathered_n(struct s2_ofdm_demod *d,
+                                                               const int16_t *const g_ptrs[S2_DEMOD_MAX_ANTS],
+                                                               int gathered_full, uint8_t gathered_ph,
+                                                               int skip_comb_ring,
+                                                               float *out_c, float *out_g, int *out_good,
+                                                               uint8_t *out_ph, float *out_bpwr,
+                                                               int *out_need_w_upd, int *out_slip,
+                                                               uint32_t *out_sym_idx)
 {
     const float kS  = 1.0f / 32768.0f;
+    const float kS2 = kS * kS;
     const float wph = -0.04908738521234052f;
     const int   sh  = d->sh;
-    const int   two = (d->ants == 2 && g1 != 0);
+    const int   na  = d->ants;
+    const uint32_t all_mask = (1u << (uint32_t)na) - 1u;
+    uint32_t act_mask = all_mask & ~d->clip_mask;
+    if (act_mask == 0u) act_mask = all_mask;
     int slip_req = 0;
 
-    /* 1. Ultra-fast 2-atan2 complex continual-pilot phase & slope tracker across g[0..23]!
-     * Eliminates 23x atan2f + 23x sqrtf + 47x wrapf per symbol -> ~3x faster on Cortex-M7! */
     if (!d->have_ref) {
         for (int i = 0; i < 24; i++) {
             float cs = k_s2_pil_w_cs[i], sn = k_s2_pil_w_sn[i];
-            float r0 = (float)g0[2 * i] * kS, i0 = (float)g0[2 * i + 1] * kS;
-            float p0r = r0 * cs - i0 * sn, p0i = r0 * sn + i0 * cs;
-            d->pref_re[0][i] = p0r;
-            d->pref_im[0][i] = p0i;
-            float pp = p0r * p0r + p0i * p0i;
-            if (two) {
-                float r1 = (float)g1[2 * i] * kS, i1 = (float)g1[2 * i + 1] * kS;
-                float p1r = r1 * cs - i1 * sn, p1i = r1 * sn + i1 * cs;
-                d->pref_re[1][i] = p1r;
-                d->pref_im[1][i] = p1i;
-                pp += p1r * p1r + p1i * p1i;
+            float pp = 0.0f;
+            for (int a = 0; a < na; a++) {
+                const int16_t *ga = g_ptrs[a];
+                float r = (float)ga[2 * i] * kS, im = (float)ga[2 * i + 1] * kS;
+                float pr = r * cs - im * sn, pi = r * sn + im * cs;
+                d->pref_re[a][i] = pr;
+                d->pref_im[a][i] = pi;
+                if (act_mask & (1u << (uint32_t)a)) pp += pr * pr + pi * pi;
             }
             d->inv_pp[i] = 1.0f / (pp + 1e-30f);
         }
+        d->inv_pp_mask = act_mask;
         d->have_ref = 1;
+    } else if (d->inv_pp_mask != act_mask) {
+        for (int i = 0; i < 24; i++) {
+            float pp = 0.0f;
+            for (int a = 0; a < na; a++) {
+                if (!(act_mask & (1u << (uint32_t)a))) continue;
+                float pr = d->pref_re[a][i], pi = d->pref_im[a][i];
+                pp += pr * pr + pi * pi;
+            }
+            d->inv_pp[i] = 1.0f / (pp + 1e-30f);
+        }
+        d->inv_pp_mask = act_mask;
     }
 
-    float ur[24], ui[24];
-    for (int i = 0; i < 24; i++) {
-        float r0 = (float)g0[2 * i], i0 = (float)g0[2 * i + 1];
-        float pr = d->pref_re[0][i], pi = d->pref_im[0][i];
-        float zr = r0 * pr + i0 * pi;
-        float zi = i0 * pr - r0 * pi;
-        if (two) {
-            float r1 = (float)g1[2 * i], i1 = (float)g1[2 * i + 1];
-            float qr = d->pref_re[1][i], qi = d->pref_im[1][i];
-            zr += r1 * qr + i1 * qi;
-            zi += i1 * qr - r1 * qi;
+    /* 1. Continual-pilot correlation: antenna-outer linear reads (3 cache lines/ant, 0 vdiv!) */
+    float zr[24], zi[24];
+    for (int i = 0; i < 24; i++) { zr[i] = 0.0f; zi[i] = 0.0f; }
+    for (int a = 0; a < na; a++) {
+        if (!(act_mask & (1u << (uint32_t)a))) continue;
+        const int16_t *ga = g_ptrs[a];
+        const float *pre_r = d->pref_re[a];
+        const float *pre_i = d->pref_im[a];
+#if defined(__clang__)
+#pragma clang loop unroll(disable)
+#endif
+        for (int i = 0; i < 24; i++) {
+            float r  = (float)ga[2 * i], im = (float)ga[2 * i + 1];
+            float pr = pre_r[i],         pi = pre_i[i];
+            zr[i] += r * pr + im * pi;
+            zi[i] += im * pr - r * pi;
         }
+    }
+    float ur[24], ui[24];
+#if defined(__clang__)
+#pragma clang loop unroll(disable)
+#endif
+    for (int i = 0; i < 24; i++) {
         float invp = d->inv_pp[i] * kS;
         float wc = k_s2_pil_w_cs[i] * invp;
         float ws = k_s2_pil_w_sn[i] * invp;
-        ur[i] = zr * wc - zi * ws;
-        ui[i] = zr * ws + zi * wc;
+        ur[i] = zr[i] * wc - zi[i] * ws;
+        ui[i] = zr[i] * ws + zi[i] * wc;
     }
 
-    /* Coarse slope g0_s from 22 same-half adjacent complex pilot conjugate products (1 atan2 total!) */
     float dr = 0.0f, di = 0.0f;
+#if defined(__clang__)
+#pragma clang loop unroll(disable)
+#endif
     for (int i = 0; i < 23; i++) {
-        if (i == 11) continue; /* skip 112-bin DC gap; remaining 22 gaps span 776 bins */
+        if (i == 11) continue;
         dr += ur[i + 1] * ur[i] + ui[i + 1] * ui[i];
         di += ui[i + 1] * ur[i] - ur[i + 1] * ui[i];
     }
     float g0_s = s2_atan2f(di, dr) * (22.0f / 776.0f);
 
-    /* Derotate 24 pilots by exp(-j * g0_s * k_i) -> coherent vector sum (sre, sim) & power sum_p2 */
     float vr[24], vi[24];
     float sre = 0.0f, sim = 0.0f, sum_p2 = 0.0f;
-    int need_wrap = (s2_fabsf(g0_s) > 0.0065f) ? 1 : 0;
-    if (d->slip) {
-        s2_ofdm_pil_derot_exact(ur, ui, g0_s, vr, vi, &sre, &sim, &sum_p2);
-    } else {
-        for (int i = 0; i < 24; i++) {
-            float ang = g0_s * (float)k_s2_ofdm_pilots[i];
-            if (need_wrap) ang = s2_wrapf(ang);
-            float sn, cs;
-            s2_sincosf_coarse(ang, &sn, &cs);
-            float r = ur[i] * cs + ui[i] * sn;
-            float im = ui[i] * cs - ur[i] * sn;
-            vr[i] = r;
-            vi[i] = im;
-            sre += r;
-            sim += im;
-            sum_p2 += r * r + im * im;
-        }
-    }
+    s2_ofdm_pil_derot_exact(ur, ui, g0_s, vr, vi, &sre, &sim, &sum_p2);
     float s2   = sre * sre + sim * sim;
     float c0   = s2_atan2f(sim, sre);
     int   good = (s2 >= 9.0f * sum_p2 && sum_p2 > 1e-24f) ? 1 : 0;
 
-    /* Exact linear regression (c1, g1_s) on residual phase (skipped on unlocked noise symbols!) */
     float c = c0, g = g0_s;
     if (good) {
         float inv_s = 1.0f / (s2_sqrtf(s2) + 1e-30f);
         float cs0   = sre * inv_s;
         float sn0   = sim * inv_s;
         float sa = 0.0f, ska = 0.0f;
+#if defined(__clang__)
+#pragma clang loop unroll(disable)
+#endif
         for (int i = 0; i < 24; i++) {
             float wr  = vr[i] * cs0 + vi[i] * sn0;
             float wi  = vi[i] * cs0 - vr[i] * sn0;
@@ -1749,24 +1765,26 @@ static S2_DEMOD_NOINLINE void s2_ofdm_demod_pre_mrc_gathered(struct s2_ofdm_demo
     if (good) {
         float delta = g * (1024.0f / 6.283185307f);
         d->timing_err_samps = delta;
-        /* Hysteresis even-slip (+-2 sample) timing tracker:
-         * Smooth dt (alpha=1/8), slip -2 only at >= +1.45 (-> -0.55) or +2 at <= -1.45 (-> +0.55)
-         * with 32-symbol cooldown -> ZERO +-2 ping-pong and ZERO unnecessary g_jumped CPU spikes! */
-        if (d->sym_in == 0u || !was_good) {
-            d->sym_t_acc = delta;
+        /* Stage D0.4 MOVE_MAX = 6.0 gap guard: large post-gap jump triggers immediate CP re-anchor */
+        if (s2_fabsf(delta) > S2_DEMOD_MOVE_MAX) {
+            d->timing_jump_req = 1u;
         } else {
-            d->sym_t_acc += (delta - d->sym_t_acc) * 0.125f;
-        }
-        if (d->drift > 0.0f) {
-            d->drift -= 1.0f;
-        } else if (was_good && d->sym_t_acc >= 1.15f) {
-            slip_req      = -2;
-            d->sym_t_acc -= 2.0f;
-            d->drift      = 32.0f;
-        } else if (was_good && d->sym_t_acc <= -1.15f) {
-            slip_req      = +2;
-            d->sym_t_acc += 2.0f;
-            d->drift      = 32.0f;
+            if (d->sym_in == 0u || !was_good) {
+                d->sym_t_acc = delta;
+            } else {
+                d->sym_t_acc += (delta - d->sym_t_acc) * 0.125f;
+            }
+            if (d->drift > 0.0f) {
+                d->drift -= 1.0f;
+            } else if (was_good && d->sym_t_acc >= 1.15f) {
+                slip_req      = -2;
+                d->sym_t_acc -= 2.0f;
+                d->drift      = 32.0f;
+            } else if (was_good && d->sym_t_acc <= -1.15f) {
+                slip_req      = +2;
+                d->sym_t_acc += 2.0f;
+                d->drift      = 32.0f;
+            }
         }
         if (d->sym_in > 0u && was_good) {
             float nom_step = 6.283185307f * (float)(1 + sh) * (1056.0f / 1024.0f);
@@ -1786,70 +1804,93 @@ static S2_DEMOD_NOINLINE void s2_ofdm_demod_pre_mrc_gathered(struct s2_ofdm_demo
             int k = k_s2_ofdm_pilots[i];
             float sn, cs;
             s2_sincosf_fast(wph * (float)(k + 1) - c - g * (float)k, &sn, &cs);
-            float r0 = (float)g0[2 * i] * kS, i0 = (float)g0[2 * i + 1] * kS;
-            float e0r = r0 * cs - i0 * sn, e0i = r0 * sn + i0 * cs;
-            float p0r = d->pref_re[0][i] + (e0r - d->pref_re[0][i]) * alpha;
-            float p0i = d->pref_im[0][i] + (e0i - d->pref_im[0][i]) * alpha;
-            d->pref_re[0][i] = p0r;
-            d->pref_im[0][i] = p0i;
-            float pp = p0r * p0r + p0i * p0i;
-            if (two) {
-                float r1 = (float)g1[2 * i] * kS, i1 = (float)g1[2 * i + 1] * kS;
-                float e1r = r1 * cs - i1 * sn, e1i = r1 * sn + i1 * cs;
-                float p1r = d->pref_re[1][i] + (e1r - d->pref_re[1][i]) * alpha;
-                float p1i = d->pref_im[1][i] + (e1i - d->pref_im[1][i]) * alpha;
-                d->pref_re[1][i] = p1r;
-                d->pref_im[1][i] = p1i;
-                pp += p1r * p1r + p1i * p1i;
+            float pp = 0.0f;
+            for (int a = 0; a < na; a++) {
+                const int16_t *ga = g_ptrs[a];
+                float r = (float)ga[2 * i] * kS, im = (float)ga[2 * i + 1] * kS;
+                float er = r * cs - im * sn, ei = r * sn + im * cs;
+                float pr = d->pref_re[a][i] + (er - d->pref_re[a][i]) * alpha;
+                float pi = d->pref_im[a][i] + (ei - d->pref_im[a][i]) * alpha;
+                d->pref_re[a][i] = pr;
+                d->pref_im[a][i] = pi;
+                if (act_mask & (1u << (uint32_t)a)) pp += pr * pr + pi * pi;
             }
             d->inv_pp[i] = 1.0f / (pp + 1e-30f);
         }
+        d->inv_pp_mask = act_mask;
     }
 
-    /* 2. DC-hole noise variance across contiguous g[24..34] (once per 4-sym bank, same 64-sym tau!) */
+    /* 2. DC-hole noise variance across contiguous g[24..34] using 1-cycle SMUAD */
     if ((d->sym_in & 3u) == 0u || d->noise[0] < 0.0f) {
-        float pw0 = 0.0f, pw1 = 0.0f;
+        uint32_t dc_mask = 0x7ffu;
+        int nn = 11;
         if (d->dc_skip) {
-            s2_demod_hole_noise_dc(d, g0, g1, two, 1, &pw0, &pw1);
-        } else {
-            for (int i = 24; i < 35; i++) {
-                float r0 = (float)g0[2 * i] * kS, i0 = (float)g0[2 * i + 1] * kS;
-                pw0 += r0 * r0 + i0 * i0;
-                if (two) {
-                    float r1 = (float)g1[2 * i] * kS, i1 = (float)g1[2 * i + 1] * kS;
-                    pw1 += r1 * r1 + i1 * i1;
+            dc_mask = 0u;
+            nn = 0;
+            int idx = 0;
+            for (int k = -8; k <= 3; k++) {
+                if (k == 0) continue;
+                int f = (k + 1 + sh) & 1023;
+                if (!s2_demod_dc_near(d, f)) {
+                    dc_mask |= (1u << (uint32_t)idx);
+                    nn++;
                 }
+                idx++;
             }
         }
-        pw0 *= (1.0f / 11.0f);
-        d->noise[0] = (d->noise[0] < 0.0f) ? pw0 : (d->noise[0] + (pw0 - d->noise[0]) * (1.0f / 16.0f));
-        if (two) {
-            pw1 *= (1.0f / 11.0f);
-            d->noise[1] = (d->noise[1] < 0.0f) ? pw1 : (d->noise[1] + (pw1 - d->noise[1]) * (1.0f / 16.0f));
+        float inv_n = (nn > 0) ? (kS2 / (float)nn) : 0.0f;
+        for (int a = 0; a < na; a++) {
+            const uint32_t *gw = (const uint32_t *)(const void *)g_ptrs[a];
+            uint32_t acc_lo = 0u, acc_hi = 0u;
+#if defined(__clang__)
+#pragma clang loop unroll(disable)
+#endif
+            for (int i = 0; i < 11; i++) {
+                if (!(dc_mask & (1u << (uint32_t)i))) continue;
+                uint32_t w = gw[24 + i];
+                uint32_t p = (uint32_t)s2_smuad(w, w);
+                uint32_t nlo = acc_lo + p;
+                if (nlo < acc_lo) acc_hi++;
+                acc_lo = nlo;
+            }
+            float pa = ((float)acc_hi * 4294967296.0f + (float)acc_lo) * inv_n;
+            d->noise[a] = (d->noise[a] < 0.0f) ? pa : (d->noise[a] + (pa - d->noise[a]) * (1.0f / 16.0f));
         }
     }
 
-    /* 3. Scattered-pilot comb phase detector (when gathered_full) + fused band power & ring store */
+    /* 3. Scattered-pilot comb phase detector (when gathered_full) + band power via 1-cycle SMUAD */
     float bpwr_est = 0.0f;
     if (gathered_full) {
-        int meas = 0;
-        float best_sum = -1.0f;
-        for (int b = 0; b < 4; b++) {
-            float bsum = 0.0f;
+        float bsum[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+        for (int a = 0; a < na; a++) {
+            if (!(act_mask & (1u << (uint32_t)a))) continue;
+            const uint32_t *gw = (const uint32_t *)(const void *)g_ptrs[a];
+            uint32_t lo0 = 0u, hi0 = 0u, lo1 = 0u, hi1 = 0u, lo2 = 0u, hi2 = 0u, lo3 = 0u, hi3 = 0u;
+#if defined(__clang__)
+#pragma clang loop unroll(disable)
+#endif
             for (int m = 0; m < 28; m++) {
-                int gi = 35 + b + 4 * m;
-                float r0 = (float)g0[2 * gi] * kS, i0 = (float)g0[2 * gi + 1] * kS;
-                float e  = r0 * r0 + i0 * i0;
-                if (two) {
-                    float r1 = (float)g1[2 * gi] * kS, i1 = (float)g1[2 * gi + 1] * kS;
-                    e += r1 * r1 + i1 * i1;
-                }
-                bsum     += e;
-                bpwr_est += e;
+                int gi = 35 + (m << 2);
+                uint32_t w0 = gw[gi + 0], w1 = gw[gi + 1], w2 = gw[gi + 2], w3 = gw[gi + 3];
+                uint32_t p0 = (uint32_t)s2_smuad(w0, w0);
+                uint32_t p1 = (uint32_t)s2_smuad(w1, w1);
+                uint32_t p2 = (uint32_t)s2_smuad(w2, w2);
+                uint32_t p3 = (uint32_t)s2_smuad(w3, w3);
+                uint32_t n0 = lo0 + p0; if (n0 < lo0) hi0++; lo0 = n0;
+                uint32_t n1 = lo1 + p1; if (n1 < lo1) hi1++; lo1 = n1;
+                uint32_t n2 = lo2 + p2; if (n2 < lo2) hi2++; lo2 = n2;
+                uint32_t n3 = lo3 + p3; if (n3 < lo3) hi3++; lo3 = n3;
             }
-            if (bsum > best_sum) { best_sum = bsum; meas = b; }
+            bsum[0] += ((float)hi0 * 4294967296.0f + (float)lo0) * kS2;
+            bsum[1] += ((float)hi1 * 4294967296.0f + (float)lo1) * kS2;
+            bsum[2] += ((float)hi2 * 4294967296.0f + (float)lo2) * kS2;
+            bsum[3] += ((float)hi3 * 4294967296.0f + (float)lo3) * kS2;
         }
-        bpwr_est *= (889.0f / 112.0f);
+        int meas = 0;
+        for (int b = 1; b < 4; b++) {
+            if (bsum[b] > bsum[meas]) meas = b;
+        }
+        bpwr_est = (bsum[0] + bsum[1] + bsum[2] + bsum[3]) * (889.0f / 112.0f);
         if (good) {
             int off = (int)(((uint32_t)meas + d->sym_in) & 3u);
             for (int o = 0; o < 4; o++) {
@@ -1864,14 +1905,16 @@ static S2_DEMOD_NOINLINE void s2_ofdm_demod_pre_mrc_gathered(struct s2_ofdm_demo
     }
     uint8_t ph = (uint8_t)(((best_off - (int)(d->sym_in & 3u)) + 4) & 3);
 
-    /* 4. Store active 28 scattered comb bins into 32-symbol ring ONLY during the active capture
-     *    window before each weight refresh */
     const uint32_t every = s2_demod_refresh_every(d->track);
     const uint32_t win   = (d->track & S2_DEMOD_TRACK_REFRESH) ? S2_DEMOD_FAST_AVG : S2_DEMOD_AVG;
+    const int      two   = (na == 2 && g_ptrs[1] != 0);
     const int      xs    = two && (d->track & S2_DEMOD_TRACK_XSIGN) != 0u;
-    int need_comb_ring = (d->sym_in < S2_DEMOD_AVG ||
-                          (d->sym_in & (every - 1u)) >= (every - win)) ? 1 : 0;
+    int need_comb_ring = (!skip_comb_ring && na <= 2 &&
+                          (d->sym_in < S2_DEMOD_AVG ||
+                           (d->sym_in & (every - 1u)) >= (every - win))) ? 1 : 0;
     if (need_comb_ring && (gathered_full || ph == gathered_ph)) {
+        const int16_t *g0 = g_ptrs[0];
+        const int16_t *g1 = g_ptrs[1];
         uint32_t slot = d->sym_in & (S2_DEMOD_AVG - 1u);
         d->win_ph[slot] = ph;
         int k0 = -444 + (int)ph * 8;
@@ -1903,17 +1946,20 @@ static S2_DEMOD_NOINLINE void s2_ofdm_demod_pre_mrc_gathered(struct s2_ofdm_demo
         }
         if (!gathered_full) bpwr_est = bp_acc * (889.0f / 28.0f);
     } else if (!gathered_full) {
-        /* Fast 7-bin strided band-power estimate (4x faster on non-ring symbols!) */
-        for (int m = 0; m < 28; m += 4) {
-            int gi = 35 + m;
-            float r0 = (float)g0[2 * gi] * kS, i0 = (float)g0[2 * gi + 1] * kS;
-            bpwr_est += r0 * r0 + i0 * i0;
-            if (two) {
-                float r1 = (float)g1[2 * gi] * kS, i1 = (float)g1[2 * gi + 1] * kS;
-                bpwr_est += r1 * r1 + i1 * i1;
+        /* 5 contiguous comb bins gi=35..39 sit inside the SAME 32B cache line as DC bins 32..34! */
+        uint32_t bp_lo = 0u, bp_hi = 0u;
+        for (int a = 0; a < na; a++) {
+            if (!(act_mask & (1u << (uint32_t)a))) continue;
+            const uint32_t *gw = (const uint32_t *)(const void *)g_ptrs[a];
+            for (int gi = 35; gi < 40; gi++) {
+                uint32_t w = gw[gi];
+                uint32_t p = (uint32_t)s2_smuad(w, w);
+                uint32_t n = bp_lo + p;
+                if (n < bp_lo) bp_hi++;
+                bp_lo = n;
             }
         }
-        bpwr_est *= (889.0f / 7.0f);
+        bpwr_est = ((float)bp_hi * 4294967296.0f + (float)bp_lo) * (kS2 * (889.0f / 5.0f));
     }
 
     int g_moved  = (good && was_good && s2_fabsf(g - (d->g_baked + d->g_frame)) > 0.0040f) ? 1 : 0;
@@ -1929,6 +1975,23 @@ static S2_DEMOD_NOINLINE void s2_ofdm_demod_pre_mrc_gathered(struct s2_ofdm_demo
     *out_need_w_upd = need_upd;
     if (out_slip)    *out_slip    = slip_req;
     if (out_sym_idx) *out_sym_idx = cur_idx;
+}
+
+/*
+ * Backwards-compatible 1/2-antenna Step 1 wrapper (preserves existing host & inline callers).
+ */
+static inline void s2_ofdm_demod_pre_mrc_gathered(struct s2_ofdm_demod *d,
+                                                  const int16_t *g0, const int16_t *g1,
+                                                  int gathered_full, uint8_t gathered_ph,
+                                                  float *out_c, float *out_g, int *out_good,
+                                                  uint8_t *out_ph, float *out_bpwr,
+                                                  int *out_need_w_upd, int *out_slip,
+                                                  uint32_t *out_sym_idx)
+{
+    const int16_t *ptrs[S2_DEMOD_MAX_ANTS] = { g0, g1, (const int16_t *)0, (const int16_t *)0 };
+    s2_ofdm_demod_pre_mrc_gathered_n(d, ptrs, gathered_full, gathered_ph, 0,
+                                     out_c, out_g, out_good, out_ph, out_bpwr,
+                                     out_need_w_upd, out_slip, out_sym_idx);
 }
 
 /*
@@ -2103,7 +2166,8 @@ static S2_DEMOD_NOINLINE void s2_ofdm_demod_prep_slice_dg(struct s2_ofdm_demod *
     pkt->magic     = S2_OFDM_SYM_PKT_MAGIC;
     pkt->ph        = ph;
     pkt->flags     = (uint8_t)((good ? S2_OFDM_SYM_FLAG_GOOD : 0u) |
-                               ((d->ants == 2) ? S2_OFDM_SYM_FLAG_2ANT_MRC : 0u) |
+                               ((d->ants >= 2) ? S2_OFDM_SYM_FLAG_2ANT_MRC : 0u) |
+                               ((d->ants == 4) ? S2_OFDM_SYM_FLAG_4ANT_MRC : 0u) |
                                (d->need_lock_flag ? S2_OFDM_SYM_FLAG_LOCK_RESET : 0u));
     d->need_lock_flag = 0u;
     pkt->sym_idx   = sym_idx;

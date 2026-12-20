@@ -10,7 +10,8 @@ uint64_t now_us(void);
 /* Restarts the radio with standalone Sparrow2 Phase C/D firmware (ap_ofdm.bin + cp_ofdm.bin + stock l1c.img).
  * Exposes USB 3.0 SuperSpeed 1209:5332 with zero stock AP/CP/DSP code running. */
 int radio_load_s2(const char *ap_path, const char *cp_path, const volatile int *stop);
-/* WIP: Restarts the radio with standalone ap_ofdm.bin + standalone l1c_ofdm.bin (no stock l1c.img or cp.img). */
+/* Standalone L1C AMT Lite boot (ap_ofdm.bin + l1c_ofdm.bin + optional cp_ofdm.bin, zero stock l1c/cp). */
+int radio_load_s2_lite_cp(const char *ap_path, const char *l1c_path, const char *cp_path, const volatile int *stop);
 int radio_load_s2_lite(const char *ap_path, const char *l1c_path, const volatile int *stop);
 /* Standalone LO offset above channel in kHz (0..500; default 0 = 5470.0 MHz base, DC spur in bin 0). */
 #define S2_LO_KHZ_DEFAULT 0

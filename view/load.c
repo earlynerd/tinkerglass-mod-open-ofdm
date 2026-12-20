@@ -401,7 +401,7 @@ out:
 int radio_load_s2(const char *ap_path, const char *cp_path, const volatile int *stop) {
     size_t ap_n = 0, cp_n = 0;
     uint8_t *ap = slurp(ap_path, 163840u, &ap_n);
-    uint8_t *cp = ap ? slurp(cp_path, 32768u, &cp_n) : NULL;
+    uint8_t *cp = ap ? slurp(cp_path, 65536u, &cp_n) : NULL;
     if (!ap || !cp) { free(ap); free(cp); return -1; }
     ap_n = (ap_n + 3u) & ~(size_t)3u;
     cp_n = (cp_n + 3u) & ~(size_t)3u;
@@ -432,7 +432,9 @@ static const struct { const char *part, *file; } STAGE_S2_LITE[] = {
     { "modem-sparrow-scp", SET "scp.img"      },
 };
 
-static int start_s2_lite(const uint8_t *ap, size_t ap_n, const uint8_t *l1c, size_t l1c_n) {
+static int start_s2_lite(const uint8_t *ap, size_t ap_n,
+                         const uint8_t *l1c, size_t l1c_n,
+                         const uint8_t *cp, size_t cp_n) {
     char o[1024];
     int fd = usb_wait(0x2ca3, 0x0040, 8000);
     if (fd < 0) return fail("it did not come up after the reset");
@@ -494,6 +496,10 @@ static int start_s2_lite(const uint8_t *ap, size_t ap_n, const uint8_t *l1c, siz
     }
 
     if (stopped()) goto out;
+    if (cp && cp_n >= 256u) {
+        if (stage_ram_bin(fd, tty, "cp_ofdm", cp, cp_n, 0x70000000u) < 0) goto out;
+    }
+    if (stopped()) goto out;
     if (stage_ram_bin(fd, tty, "ap_ofdm", ap, ap_n, 0x00000400u) < 0) goto out;
 
     tcflush(tty, TCIFLUSH);
@@ -501,7 +507,8 @@ static int start_s2_lite(const uint8_t *ap, size_t ap_n, const uint8_t *l1c, siz
         fail("chain 0x400 write failed");
         goto out;
     }
-    fprintf(stderr, "radio: chained into standalone ap_ofdm @ 0x400 (L1C AMT Lite mode)\n");
+    fprintf(stderr, "radio: chained into standalone ap_ofdm @ 0x400 (L1C AMT Lite%s mode)\n",
+            (cp && cp_n >= 256u) ? " + CP MRC" : "");
     r = 0;
 out:
     if (tty >= 0) close(tty);
@@ -509,25 +516,44 @@ out:
     return r;
 }
 
-int radio_load_s2_lite(const char *ap_path, const char *l1c_path, const volatile int *stop) {
-    size_t ap_n = 0, l1c_n = 0;
+int radio_load_s2_lite_cp(const char *ap_path, const char *l1c_path, const char *cp_path,
+                          const volatile int *stop) {
+    size_t ap_n = 0, l1c_n = 0, cp_n = 0;
     uint8_t *ap = slurp(ap_path, 163840u, &ap_n);
     uint8_t *l1c = ap ? slurp(l1c_path, 65536u, &l1c_n) : NULL;
-    if (!ap || !l1c) { free(ap); free(l1c); return -1; }
+    uint8_t *cp = NULL;
+    if (ap && l1c && cp_path && cp_path[0]) {
+        cp = slurp(cp_path, 65536u, &cp_n);
+    } else if (ap && l1c && ap_path) {
+        /* Auto-discover sibling cp_ofdm.bin next to ap_ofdm.bin when available */
+        const char *slash = strrchr(ap_path, '/');
+        if (slash) {
+            char sib[512];
+            size_t dir_n = (size_t)(slash - ap_path);
+            if (dir_n + 13u < sizeof sib) {
+                memcpy(sib, ap_path, dir_n);
+                memcpy(sib + dir_n, "/cp_ofdm.bin", 13u);
+                if (access(sib, R_OK) == 0) cp = slurp(sib, 65536u, &cp_n);
+            }
+        }
+    }
+    if (!ap || !l1c) { free(ap); free(l1c); free(cp); return -1; }
     ap_n = (ap_n + 3u) & ~(size_t)3u;
     l1c_n = (l1c_n + 3u) & ~(size_t)3u;
+    if (cp) cp_n = (cp_n + 3u) & ~(size_t)3u;
     g_stop = stop;
     if (ap_n < 1024u || l1c_n < 256u) {
-        free(ap); free(l1c);
+        free(ap); free(l1c); free(cp);
         return fail("invalid ap_ofdm/l1c_ofdm image sizes (%zu / %zu)", ap_n, l1c_n);
     }
     if (agent(0, AGENT_MS) < 0) {
-        free(ap); free(l1c);
+        free(ap); free(l1c); free(cp);
         return fail("the stock service does not stop");
     }
-    int r = reset(2000) < 0 ? -1 : start_s2_lite(ap, ap_n, l1c, l1c_n);
+    int r = reset(2000) < 0 ? -1 : start_s2_lite(ap, ap_n, l1c, l1c_n, cp, cp_n);
     free(ap);
     free(l1c);
+    free(cp);
     if (r < 0 || stopped()) return -1;
 
     int fd = usb_wait(0x1209, 0x5332, 8000);
@@ -535,4 +561,8 @@ int radio_load_s2_lite(const char *ap_path, const char *l1c_path, const volatile
     close(fd);
     fprintf(stderr, "radio: standalone Sparrow2 L1C AMT Lite USB 3.0 (1209:5332) ready\n");
     return 0;
+}
+
+int radio_load_s2_lite(const char *ap_path, const char *l1c_path, const volatile int *stop) {
+    return radio_load_s2_lite_cp(ap_path, l1c_path, NULL, stop);
 }

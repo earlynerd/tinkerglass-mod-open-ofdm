@@ -24,3 +24,10 @@ When a decision is reversed or superseded, append a new entry rather than rewrit
 - **Why:** D0.5 confirmed the 64-bit RXDFE dump DMA natively caps 16-bit mode at 2 lanes and packs 3–4 lanes as 4×8-bit (`<= +0.37 dB` EVM delta at 24–32 LSB RMS in D0.2); D0.4 measured `-0.89` to `-1.50 dB` real-OTA EVM gain and `-18.48%` shared-notch NER reduction from Viterbi unwrapping, plus `-0.91 dB` / OSD recovery on `+10`-sample post-gap jumps with `MOVE_MAX = 6.0`.
 - **Supersedes:** (initial) Phase C greedy comb-pilot sign chain and coherence-only `good` gate
 - **Affects:** `PLAN.md`, `hook/l1c/rxdfe.c`, `hook/s2/s2_ofdm_demod.h`, `hook/s2/s2_auto_fe.h`, `dsp/`
+
+## 2026-12-19 — Fixed uncached CP DTCM `s2_csi_snap` (`0x70201000`) & hard-float `assets/cp_ofdm.bin`
+
+- **Decision:** Publish a generation-stamped seqlock `struct s2_csi_snap` (~1.85 KiB, unweighted 4×112 comb-pilot CSI + RF metadata) at fixed uncached CP DTCM `0x70201000` (`0x20001000` CP local), updated by CP on every full weight rebuild and readable by host tools via `S2_USB_OP_MEM_READ` with zero AP/DSP overhead. Build `assets/cp_ofdm.bin` with hard-float FPv5-SP via `hook/build_ap_ofdm.py --target all` alongside `assets/ap_ofdm.bin` and ship it in `mod.json`'s `assets` list.
+- **Why:** Keeping CSI export inside CP's already-idle 5 ms rebuild budget avoids touching AP or CEVA-XC DSP real-time cycles, and hard-float FPv5-SP keeps CP's full 4-antenna Viterbi + MRC weight build at `~1.5 ms` (30% of the 128-symbol refresh window).
+- **Supersedes:** (initial) soft-float `cp_ofdm.bin` in `mod.json` `build.images`
+- **Affects:** `PLAN.md`, `hook/s2/s2_cp_mrc.h`, `hook/cp_ofdm.c`, `hook/cp_ofdm.ld`, `hook/ap_ofdm.c`, `hook/build_ap_ofdm.py`, `mod.json`, `view/s2_radio.c`, `view/load.c`

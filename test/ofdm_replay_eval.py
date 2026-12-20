@@ -192,18 +192,26 @@ def run_scenario(
     frames_dir: Path | None = None,
     boot_path: str | None = None,
     rpc_path: str | None = None,
+    ants: int = 2,
+    ap_path: str | None = None,
+    cp_path: str | None = None,
+    l1c_path: str | None = None,
 ) -> tuple[bool, dict[str, object], str]:
     loop_arg = f"--loop-syms {loop_syms}" if loop_syms > 0 else ""
-    lite_arg = "--l1c-lite" if l1c_lite else ""
+    lite_arg = "--l1c-lite" if (l1c_lite or l1c_path) else ""
+    ant_arg = "--ant4" if ants == 4 else ("--ant1" if ants == 1 else "--ant2")
+    ap_arg = f"--ap {ap_path}" if ap_path else ""
+    cp_arg = f"--cp {cp_path}" if cp_path else ""
+    l1c_arg = f"--l1c {l1c_path}" if l1c_path else ""
     boot_arg = f"--boot {boot_path}" if boot_path else ""
     rpc_arg = f"--rpc {rpc_path}" if rpc_path else ""
     rem_best = "/data/local/tmp/open_ofdm_qa_best.ppm"
     rem_worst = "/data/local/tmp/open_ofdm_qa_worst.ppm"
     qa_save = f"--save-best {rem_best} --save-worst {rem_worst}" if frames_dir is not None else ""
     batch_cmd = (
-        f"{view_bin} demod-batch {remote_iq} --ant2 --offset {offset_hz:.1f} --live-fe "
-        f"{lite_arg} {boot_arg} {rpc_arg} {loop_arg} --sec {sc.sec:.3f} --cfo-hz {sc.cfo_hz:.1f} "
-        f"--drift-hz-s {sc.drift_hz_s:.1f} --cp-off {sc.cp_off} -o -"
+        f"{view_bin} demod-batch {remote_iq} {ant_arg} --offset {offset_hz:.1f} --live-fe "
+        f"{lite_arg} {ap_arg} {cp_arg} {l1c_arg} {boot_arg} {rpc_arg} {loop_arg} --sec {sc.sec:.3f} "
+        f"--cfo-hz {sc.cfo_hz:.1f} --drift-hz-s {sc.drift_hz_s:.1f} --cp-off {sc.cp_off} -o -"
     )
     replay_flags = f"--replay - --qa {qa_save}" + (" --video0" if video0 else "")
     pipe_cmd = f"{batch_cmd} | {view_bin} {replay_flags}"
@@ -372,6 +380,10 @@ def main() -> int:
     ap = argparse.ArgumentParser(description="Zero-VTX Sparrow2 silicon replay + pixel-QA regression gate.")
     ap.add_argument("--serial", default=None, help="Optional ADB device serial.")
     ap.add_argument("--view-bin", default=None, help="Device path to open_ofdm_view (auto-detects /vendor vs /data if omitted).")
+    ap.add_argument("--ants", type=int, choices=(1, 2, 4), default=2, help="Antenna count (1, 2, or 4; default: 2).")
+    ap.add_argument("--ap", default=None, help="Optional device path to ap_ofdm.bin.")
+    ap.add_argument("--cp", default=None, help="Optional device path to cp_ofdm.bin.")
+    ap.add_argument("--l1c", default=None, help="Optional device path to l1c_ofdm.bin.")
     ap.add_argument("--boot", default=None, help="Optional device path to dsp_boot.bin.")
     ap.add_argument("--rpc", default=None, help="Optional device path to dsp_rpc.bin.")
     ap.add_argument("--remote-iq", default=DEFAULT_REMOTE_IQ, help="Device path for cached 2-ant IQ capture.")
@@ -420,7 +432,7 @@ def main() -> int:
         ok, m, msg = run_scenario(
             args.serial, view_bin, args.remote_iq, sc, args.offset,
             args.loop_syms, args.video0, args.l1c_lite, base_nco_hz, frames_dir,
-            args.boot, args.rpc,
+            args.boot, args.rpc, args.ants, args.ap, args.cp, args.l1c,
         )
         if sc.name == "baseline_static" and m:
             base_nco_hz = float(m["nco_hz"])

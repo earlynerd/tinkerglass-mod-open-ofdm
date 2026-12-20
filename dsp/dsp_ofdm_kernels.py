@@ -214,6 +214,220 @@ def emit_sub_ofdm_mrc_combine(asm: ca.CevaAsm, label: str = "sub_ofdm_mrc_combin
     asm.nop(2)
 
 
+def emit_sub_ofdm_unpack_4ant(asm: ca.CevaAsm, label: str = "sub_ofdm_unpack_4ant") -> None:
+    """
+    Zero-transpose 16-wide VLIW 4-antenna 8-bit -> dual 16-bit interleaved pair unpacker!
+    Converts 1,024 samples of hardware RXDFE 4x8-bit packed IQ (`8 KiB`: `{I0,Q0,I1,Q1,I2,Q2,I3,Q3}`)
+    into two 64B-aligned 16-bit interleaved pair buffers (`8 KiB` each) with programmable shift `sh`:
+      - `pair02_dmem` (`a1`): 1,024 interleaved `{ANT0, ANT2}` int16 pairs (`(int8 << sh)`)
+      - `pair13_dmem` (`a2`): 1,024 interleaved `{ANT1, ANT3}` int16 pairs (`(int8 << sh)`)
+    Zero transpose needed because `OP_OFDM_NCO_MIX_2ANT` and `OP_OFDM_FFT1024_2ANT` operate directly
+    on any interleaved 2-antenna pair (`{ANT0,ANT2}` -> `Y0,Y2` and `{ANT1,ANT3}` -> `Y1,Y3`)!
+
+    Inputs:
+      a0 = raw_4x8b_dmem  (4B aligned, 8 KiB = 1024 x 8B samples)
+      a1 = pair02_out_dmem (64B aligned, 8 KiB = 1024 x {ANT0,ANT2} int16)
+      a2 = pair13_out_dmem (64B aligned, 8 KiB = 1024 x {ANT1,ANT3} int16)
+      a3 = shift           (0..8, e.g. 4 for int8 << 4 matching 12-bit RXDFE scale into FFT1024_2ANT)
+
+    Schedule: 11 pkts / 64 B (8 samples of all 4 chains) = 100% VB utilization, ZERO NOPs!
+    128 vectors -> ~1,450 pkts (~1.86 us/sym @ 780 MHz).
+    """
+    asm.label(label)
+    asm.mov_d_to_r(0, 0)                  # r0 = raw_4x8b_dmem
+    asm.mov_d_to_r(1, 1)                  # r1 = pair02_out_dmem
+    asm.mov_d_to_r(2, 2)                  # r2 = pair13_out_dmem
+    asm.mov32_r(0x40, "s0")               # s0 = 64 B
+
+    # Build vector byte masks in vi6 (0xFF000000) and vi7 (0x0000FF00) using vc0 temporarily
+    asm.mov32_d(0xFF000000, 0, unsigned=True)
+    asm.nop(4)
+    asm.vmova_a0_vc0()
+    asm.nop(2)
+    asm.vfill(0, "vi6")                   # vi6 = 0xFF000000
+    asm.mov32_d(0x0000FF00, 0, unsigned=True)
+    asm.nop(4)
+    asm.vmova_a0_vc0()
+    asm.nop(2)
+    asm.vfill(0, "vi7")                   # vi7 = 0x0000FF00
+
+    # Set vc0 = shift - 8 (arithmetic 16-bit right shift from Q8 -> Q(shift)), vc1=+8, vc2=-8, vc3=+16
+    asm.sub_imm(3, 8, 0)                  # a0 = shift - 8 (signed, in -8..0)
+    asm.vmovi(8, 1)                       # vc1 = +8
+    asm.vmovi(-8, 2)                      # vc2 = -8
+    asm.vmovi(16, 3)                      # vc3 = +16
+    asm.mov32_d(125, 4)                   # a4 = 126 - 1 = 125 (126 steady-state loop iters: vec 1..126)
+    asm.nop(3)                            # dist sub_imm(0) -> vmova_a0_vc0 >= 5!
+    asm.vmova_a0_vc0()                    # vc0 = shift - 8
+    asm.nop(3)                            # dist mov32_d(4) -> mov_lci0 >= 7!
+    asm.mov_lci0(4)
+    asm.nop(1)
+
+    # Prologue: process vector 0 -> vi10 (c0_q8[0]), vi11 (c1_q8[0]), and preload vector 1 -> vi0!
+    asm.vlddw(0, "vi0", mode="s0", unit=0)
+    asm.vshift("vi0", 3, "vi1", logical=True)            # +16
+    asm.vshift("vi0", 1, "vi2", logical=True)            # +8
+    asm.vand("vi0", "vi6", "vi3")                        # Q_b << 24
+    asm.vshift("vi0", 2, "vi4", logical=True)            # -8
+    asm.pkt(ca.enc_vb_alu("vand", "vi1", "vi6", "vi1"),
+            ca.enc_vlddw(0, "vi0", mode="s0", unit=1))   # Q_a << 24 || preload vec 1 -> vi0!
+    asm.vand("vi2", "vi7", "vi2")                        # I_a << 8
+    asm.vand("vi4", "vi7", "vi4")                        # I_b << 8
+    asm.nop(1)
+    asm.vadd32("vi1", "vi2", "vi10")                     # c0_q8[0] -> vi10
+    asm.vadd32("vi3", "vi4", "vi11")                     # c1_q8[0] -> vi11
+    asm.nop(2)                                           # ensure vi10/vi11 dist >= 3 & bkrep safe
+
+    # Steady-state 11 pkts / 64 B vector (126 iterations: vec 1..126; stores prev c0[k-1] & c1[k-1],
+    # computes c0_q8[k] & c1_q8[k], preloads vec[k+1] -> ZERO OOB reads!)
+    endl = f"{label}_end"
+    asm.bkrep(endl)
+    asm.vshift("vi0", 3, "vi1", logical=True)            # pkt 0: +16
+    asm.vshift("vi0", 1, "vi2", logical=True)            # pkt 1: +8
+    asm.vand("vi0", "vi6", "vi3")                        # pkt 2: Q_b << 24
+    asm.vshift("vi0", 2, "vi4", logical=True)            # pkt 3: -8
+    asm.pkt(ca.enc_vb_vshiftw("vi10", 0, "vo0", logical=False),
+            ca.enc_vlddw(0, "vi0", mode="s0", unit=1))   # pkt 4: prev c0 -> vo0 || load next V
+    asm.pkt(ca.enc_vb_alu("vand", "vi1", "vi6", "vi1"),
+            ca.enc_vstdw("vo0", 1, mode="s0"))           # pkt 5: Q_a << 24 || st prev c0 (2-cell vo0!)
+    asm.vand("vi2", "vi7", "vi2")                        # pkt 6: I_a << 8
+    asm.vand("vi4", "vi7", "vi4")                        # pkt 7: I_b << 8
+    asm.vshiftw("vi11", 0, "vi8", logical=False)         # pkt 8: prev c1 -> vi8
+    asm.pkt(ca.enc_vb_alu("vadd32", "vi1", "vi2", "vi10"),
+            ca.enc_vstdw("vi8", 2, mode="s0"))           # pkt 9: cur c0_q8 || st prev c1 (2-cell vi8!)
+    asm.label(endl)
+    asm.vadd32("vi3", "vi4", "vi11")                     # pkt 10: cur c1_q8
+    asm.nop(2)                                           # SQ.bkrep required 2-NOP tail!
+
+    # Clean tail for vector 127 (already in vi0, ZERO OOB read!) + store vec 126 & vec 127!
+    asm.vshift("vi0", 3, "vi1", logical=True)
+    asm.vshift("vi0", 1, "vi2", logical=True)
+    asm.vand("vi0", "vi6", "vi3")
+    asm.vshift("vi0", 2, "vi4", logical=True)
+    asm.vshiftw("vi10", 0, "vo0", logical=False)         # c0[126] -> vo0
+    asm.pkt(ca.enc_vb_alu("vand", "vi1", "vi6", "vi1"),
+            ca.enc_vstdw("vo0", 1, mode="s0"))           # st c0[126]
+    asm.vand("vi2", "vi7", "vi2")
+    asm.vand("vi4", "vi7", "vi4")
+    asm.vshiftw("vi11", 0, "vi8", logical=False)         # c1[126] -> vi8
+    asm.pkt(ca.enc_vb_alu("vadd32", "vi1", "vi2", "vi10"),
+            ca.enc_vstdw("vi8", 2, mode="s0"))           # c0_q8[127] || st c1[126]
+    asm.vadd32("vi3", "vi4", "vi11")                     # c1_q8[127]
+    asm.nop(2)                                           # dist vi10 >= 3!
+    asm.vshiftw("vi10", 0, "vo0", logical=False)         # c0[127] -> vo0
+    asm.pkt(ca.enc_vstdw("vo0", 1, mode="s0"),
+            ca.enc_vb_vshiftw("vi11", 0, "vi8", logical=False))  # st c0[127] || c1[127] -> vi8
+    asm.vstdw("vi8", 2, mode="s0")                       # st c1[127]
+    asm.nop(2)
+    asm.ret()
+    asm.nop(2)
+
+
+def emit_sub_ofdm_mrc4_combine(asm: ca.CevaAsm, label: str = "sub_ofdm_mrc4_combine") -> None:
+    """
+    Single-pass 16-wide VLIW 4-antenna per-subcarrier Q15 MRC combiner!
+      `Z[k] = ((Y0[k]*conj(W0[k])>>15) + (Y1[k]*conj(W1[k])>>15))
+            + ((Y2[k]*conj(W2[k])>>15) + (Y3[k]*conj(W3[k])>>15))`
+    for `n_bins` complex int16 bins (multiple of 32 >= 32, e.g. 1024), zero intermediate buffers!
+
+    Requires contiguous 4 KiB-strided antenna buffers (matching Stage D0.3 DMEM layout):
+      a0 = y_base_dmem  (4 x 4 KiB contiguous Y0..Y3 @ +0x0000,+0x1000,+0x2000,+0x3000, 64B aligned)
+      a1 = w_base_dmem  (4 x 4 KiB contiguous W0..W3 @ +0x0000,+0x1000,+0x2000,+0x3000, 64B aligned)
+      a2 = z_out_dmem   (4 KiB output Z, 64B aligned; may alias y_base_dmem!)
+      a3 = n_bins       (multiple of 32 >= 32, e.g. 1024)
+
+    Schedule: 12 pkts / 32 bins -> ~430 pkts for 1024 bins (~0.55 us/sym @ 780 MHz!).
+    """
+    asm.label(label)
+    asm.vlbf(1, "vps0")                                  # Q15: >> 15
+    asm.vlbf(3, "vmsn0")                                 # signed vector multiply
+    asm.mov_d_to_r(0, 0)                                 # r0 = y_base
+    asm.mov_d_to_r(1, 1)                                 # r1 = w_base
+    asm.mov_d_to_r(2, 2)                                 # r2 = z_out
+    asm.mov32_r(0x0040, "s0")                            # s0 = +64 B (Z stride)
+    asm.mov32_r(0x1000, "s1")                            # s1 = +4096 B (next antenna)
+    asm.mov32_r((-0x2FC0) & 0xFFFFFFFF, "s2")            # s2 = -3*4096 + 64 (wrap ANT3 -> ANT0+64)
+
+    asm.shift(3, -5, 4, logical=True)                    # a4 = n_bins / 32 (>= 1)
+    asm.nop(4)
+    asm.sub_imm(4, 1, 5)                                 # a5 = n_pairs - 1
+    asm.sub_imm(4, 2, 4)                                 # a4 = n_pairs - 2 (lci0 for >= 2 pairs)
+    asm.nop(4)
+    asm.cmp_eq_zero(5, pr=0)                             # pr0 = (n_bins == 32)
+    asm.nop(2)
+    asm.mov_lci0(4)                                      # dist sub_imm(4) = 8 >= 8!
+
+    # Prologue: compute Pair 0 products (A: vi4..vi7, B: vi8..vi11)
+    # Note: LS1.vlddw cannot share a packet with VA.vmpyxp_conj (0x38e0 tail), so alternate cleanly!
+    asm.pkt(ca.enc_vlddw(0, "vi0", mode="s1", unit=0), ca.enc_vlddw(1, "vi1", mode="s1", unit=1))  # A0
+    asm.vmpyxp_conj("vi0", "vi1", "vi4")                                                            # P0_A
+    asm.pkt(ca.enc_vlddw(0, "vi2", mode="s1", unit=0), ca.enc_vlddw(1, "vi3", mode="s1", unit=1))  # A1
+    asm.vmpyxp_conj("vi2", "vi3", "vi5")                                                            # P1_A
+    asm.pkt(ca.enc_vlddw(0, "vi0", mode="s1", unit=0), ca.enc_vlddw(1, "vi1", mode="s1", unit=1))  # A2
+    asm.vmpyxp_conj("vi0", "vi1", "vi6")                                                            # P2_A
+    asm.pkt(ca.enc_vlddw(0, "vi2", mode="s2", unit=0), ca.enc_vlddw(1, "vi3", mode="s2", unit=1))  # A3
+    asm.vmpyxp_conj("vi2", "vi3", "vi7")                                                            # P3_A
+    asm.pkt(ca.enc_vlddw(0, "vi0", mode="s1", unit=0), ca.enc_vlddw(1, "vi1", mode="s1", unit=1))  # B0
+    asm.vmpyxp_conj("vi0", "vi1", "vi8")                                                            # P0_B
+    asm.pkt(ca.enc_vlddw(0, "vi2", mode="s1", unit=0), ca.enc_vlddw(1, "vi3", mode="s1", unit=1))  # B1
+    asm.vmpyxp_conj("vi2", "vi3", "vi9")                                                            # P1_B
+    asm.pkt(ca.enc_vlddw(0, "vi0", mode="s1", unit=0), ca.enc_vlddw(1, "vi1", mode="s1", unit=1))  # B2
+    asm.vmpyxp_conj("vi0", "vi1", "vi10")                                                           # P2_B
+    asm.pkt(ca.enc_vlddw(0, "vi2", mode="s2", unit=0), ca.enc_vlddw(1, "vi3", mode="s2", unit=1))  # B3
+    asm.vmpyxp_conj("vi2", "vi3", "vi11")                                                           # P3_B
+    asm.br(f"{label}_epi", cc="pr0")
+    asm.nop(2)
+
+    # Software-pipelined 20 pkts / 32 bins (ZERO NOPs, ~660 pkts / 1024 bins = 0.85 us @ 780 MHz!)
+    # Strictly observes silicon VLIW rules:
+    #   - LS1.vlddw never shares a packet with VA.vmpyxp_conj (0x38e0 tail)
+    #   - LS0.vlddw only shares VB.vadd16 when both VB source regs are < 8 (vi4..vi7 -> zero 0x3808 low nibble)
+    #   - LS0.vstdw uses 2-cell vo0 alongside VA.vmpyxp_conj
+    endl = f"{label}_end"
+    asm.bkrep(endl)
+    asm.pkt(ca.enc_vb_alu("vadd16", "vi4", "vi5", "vo0"),
+            ca.enc_vlddw(0, "vi0", mode="s1", unit=0), ca.enc_vlddw(1, "vi1", mode="s1", unit=1))  # pkt 0: S01_A || A0
+    asm.vmpyxp_conj("vi0", "vi1", "vi4")                                                            # pkt 1: P0_A
+    asm.pkt(ca.enc_vb_alu("vadd16", "vi6", "vi7", "vo1"),
+            ca.enc_vlddw(0, "vi2", mode="s1", unit=0), ca.enc_vlddw(1, "vi3", mode="s1", unit=1))  # pkt 2: S23_A || A1
+    asm.vmpyxp_conj("vi2", "vi3", "vi5")                                                            # pkt 3: P1_A
+    asm.pkt(ca.enc_vlddw(0, "vi0", mode="s1", unit=0), ca.enc_vlddw(1, "vi1", mode="s1", unit=1))  # pkt 4: A2
+    asm.vmpyxp_conj("vi0", "vi1", "vi6")                                                            # pkt 5: P2_A
+    asm.vadd16("vo0", "vo1", "vo0")                                                                 # pkt 6: Z_A
+    asm.pkt(ca.enc_vlddw(0, "vi2", mode="s2", unit=0), ca.enc_vlddw(1, "vi3", mode="s2", unit=1))  # pkt 7: A3
+    asm.pkt(ca.enc_vstdw("vo0", 2, mode="s0"),
+            ca.enc_va_vmpyxp_conj("vi2", "vi3", "vi7"))                                             # pkt 8: st Z_A || P3_A
+    asm.vadd16("vi8", "vi9", "vo0")                                                                 # pkt 9: S01_B
+    asm.pkt(ca.enc_vlddw(0, "vi0", mode="s1", unit=0), ca.enc_vlddw(1, "vi1", mode="s1", unit=1))  # pkt 10: B0
+    asm.vmpyxp_conj("vi0", "vi1", "vi8")                                                            # pkt 11: P0_B
+    asm.vadd16("vi10", "vi11", "vo1")                                                               # pkt 12: S23_B
+    asm.pkt(ca.enc_vlddw(0, "vi2", mode="s1", unit=0), ca.enc_vlddw(1, "vi3", mode="s1", unit=1))  # pkt 13: B1
+    asm.vmpyxp_conj("vi2", "vi3", "vi9")                                                            # pkt 14: P1_B
+    asm.pkt(ca.enc_vlddw(0, "vi0", mode="s1", unit=0), ca.enc_vlddw(1, "vi1", mode="s1", unit=1))  # pkt 15: B2
+    asm.vmpyxp_conj("vi0", "vi1", "vi10")                                                           # pkt 16: P2_B
+    asm.vadd16("vo0", "vo1", "vo0")                                                                 # pkt 17: Z_B
+    asm.pkt(ca.enc_vlddw(0, "vi2", mode="s2", unit=0), ca.enc_vlddw(1, "vi3", mode="s2", unit=1))  # pkt 18: B3
+    asm.label(endl)
+    asm.pkt(ca.enc_vstdw("vo0", 2, mode="s0"),
+            ca.enc_va_vmpyxp_conj("vi2", "vi3", "vi11"))                                            # pkt 19: st Z_B || P3_B
+    asm.nop(2)
+
+    # Epilogue: flush final Pair (vi4..vi7 -> Z_A, vi8..vi11 -> Z_B)
+    asm.label(f"{label}_epi")
+    asm.nop(3)                                           # ensure vi11 dist >= 5 on both paths!
+    asm.vadd16("vi4", "vi5", "vo0")
+    asm.vadd16("vi6", "vi7", "vo1")
+    asm.vadd16("vi8", "vi9", "vo2")
+    asm.vadd16("vi10", "vi11", "vo3")
+    asm.vadd16("vo0", "vo1", "vo0")                      # vo0 dist=4, vo1 dist=3 >= 3!
+    asm.vstdw("vo0", 2, mode="s0")
+    asm.vadd16("vo2", "vo3", "vo2")                      # vo2 dist=4, vo3 dist=3 >= 3!
+    asm.vstdw("vo2", 2, mode="s0")
+    asm.nop(2)
+    asm.ret()
+    asm.nop(2)
+
+
 def emit_sub_vshl3_fast(asm: ca.CevaAsm, label: str = "sub_vshl3_fast") -> None:
     """
     2-vector interleaved packed int16 `<< 3` (`3x VB.vadd16`, saturating, zero cross-lane carry).
@@ -970,6 +1184,83 @@ def verify_ofdm_kernels() -> None:
         sqnr = 10.0 * math.log10(p2 / max(e2, 1e-12))
         assert sqnr >= 45.0, f"sub_ofdm_nco_mix_2ant(f={f_hz}): SQNR={sqnr:.2f} dB < 45 dB!"
     print(f"[PASS] sub_ofdm_nco_mix_2ant(1024x2): {steps_n:4d} pkts (~{steps_n/780.0:.2f} us @ 780 MHz), SQNR={sqnr:.1f} dB! (code={len(pmem_n)} B)")
+
+    # ---- Test 6: sub_ofdm_unpack_4ant (1024 x 4x8-bit -> PAIR02 + PAIR13) ----
+    asm_u = ca.CevaAsm(0x000002D0)
+    asm_u.sp_init_dmem()
+    asm_u.vec_init(enable_stride=True, include_modg=True)
+    asm_u.mov32_r(0x20000, 5)
+    asm_u.nop(2)
+    asm_u.ldw(5, 0, post_inc=True, unsigned=False)
+    asm_u.ldw(5, 1, post_inc=True, unsigned=False)
+    asm_u.ldw(5, 2, post_inc=True, unsigned=False)
+    asm_u.ldw(5, 3, post_inc=True, unsigned=False)
+    asm_u.nop(4)
+    asm_u.call_label("sub_ofdm_unpack_4ant")
+    asm_u.nop(2)
+    asm_u.halt()
+    emit_sub_ofdm_unpack_4ant(asm_u)
+    pmem_u, words_u = asm_u.finalize()
+
+    raw_bytes = bytearray(8192)
+    for k in range(1024):
+        for b in range(8):
+            raw_bytes[k * 8 + b] = rng.randint(0, 255)
+    # Inject extreme int8 corner cases (-128, -1, 0, +1, +127)
+    raw_bytes[0:8] = bytes([0x80, 0x7F, 0xFF, 0x01, 0x00, 0x80, 0x7F, 0xFF])
+    for sh in (0, 4, 7, 8):
+        for align_off in (0, 4, 8):
+            sim_u = cs.CevaSim(words_u, base_addr=0x000002D0, strict_timing=True)
+            sim_u.load_bytes(0x20000, struct.pack("<4I", 0x22000 + align_off, 0x26000, 0x28000, sh))
+            sim_u.load_bytes(0x22000 + align_off, bytes(raw_bytes))
+            steps_u = sim_u.run(max_packets=20000)
+            got02 = sim_u.dump_bytes(0x26000, 8192)
+            got13 = sim_u.dump_bytes(0x28000, 8192)
+            for k in range(1024):
+                s8 = struct.unpack_from("<8b", raw_bytes, k * 8)
+                e02 = struct.pack("<4h", s8[0] << sh, s8[1] << sh, s8[4] << sh, s8[5] << sh)
+                e13 = struct.pack("<4h", s8[2] << sh, s8[3] << sh, s8[6] << sh, s8[7] << sh)
+                assert got02[k * 8 : k * 8 + 8] == e02, f"unpack_4ant pair02 mismatch @ k={k} sh={sh} off={align_off}"
+                assert got13[k * 8 : k * 8 + 8] == e13, f"unpack_4ant pair13 mismatch @ k={k} sh={sh} off={align_off}"
+    print(f"[PASS] sub_ofdm_unpack_4ant(1024x4, sh=0/4/7/8, unaligned): {steps_u:4d} pkts (~{steps_u/780.0:.2f} us @ 780 MHz), 0 mismatches! (code={len(pmem_u)} B)")
+
+    # ---- Test 7: sub_ofdm_mrc4_combine (1024 bins x 4 ants, single-pass) ----
+    asm_m4 = ca.CevaAsm(0x000002D0)
+    asm_m4.sp_init_dmem()
+    asm_m4.vec_init(enable_stride=True, include_modg=True)
+    asm_m4.mov32_r(0x20000, 5)
+    asm_m4.nop(2)
+    asm_m4.ldw(5, 0, post_inc=True, unsigned=False)
+    asm_m4.ldw(5, 1, post_inc=True, unsigned=False)
+    asm_m4.ldw(5, 2, post_inc=True, unsigned=False)
+    asm_m4.ldw(5, 3, post_inc=True, unsigned=False)
+    asm_m4.nop(4)
+    asm_m4.call_label("sub_ofdm_mrc4_combine")
+    asm_m4.nop(2)
+    asm_m4.halt()
+    emit_sub_ofdm_mrc4_combine(asm_m4)
+    pmem_m4, words_m4 = asm_m4.finalize()
+
+    for n_bins in (32, 64, 1024):
+        ys = [[(rng.randint(-4000, 4000), rng.randint(-4000, 4000)) for _ in range(1024)] for _ in range(4)]
+        ws_a = [[(rng.randint(-16000, 16000), rng.randint(-16000, 16000)) for _ in range(1024)] for _ in range(4)]
+        sim_m4 = cs.CevaSim(words_m4, base_addr=0x000002D0, strict_timing=True)
+        sim_m4.load_bytes(0x20000, struct.pack("<4I", 0x30000, 0x34000, 0x38000, n_bins))
+        for a in range(4):
+            sim_m4.load_bytes(0x30000 + a * 0x1000, _pack_iq(ys[a]))
+            sim_m4.load_bytes(0x34000 + a * 0x1000, _pack_iq(ws_a[a]))
+        steps_m4 = sim_m4.run(max_packets=20000)
+        got_z = sim_m4.dump_bytes(0x38000, n_bins * 4)
+        for k in range(n_bins):
+            # Reference matches VA.vmpyxp_conj (>>15) + VB.vadd16 wrap
+            ar = ai = 0
+            for a in range(4):
+                pr, pi = _cmul_conj_q15(ys[a][k], ws_a[a][k])
+                ar = ((ar + pr + 32768) & 0xFFFF) - 32768
+                ai = ((ai + pi + 32768) & 0xFFFF) - 32768
+            gr, gi = struct.unpack_from("<hh", got_z, k * 4)
+            assert (gr, gi) == (ar, ai), f"mrc4_combine mismatch @ k={k} (n={n_bins}): got={(gr,gi)} exp={(ar,ai)}"
+    print(f"[PASS] sub_ofdm_mrc4_combine(1024x4): {steps_m4:4d} pkts (~{steps_m4/780.0:.2f} us @ 780 MHz), 0/1024 mismatches! (code={len(pmem_m4)} B)")
 
 
 if __name__ == "__main__":

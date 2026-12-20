@@ -101,30 +101,63 @@ def parse_live_output(out: str) -> dict[str, object]:
             "osd_bad": int(m_dec.group(9)),
         })
 
-    m_tm = re.search(
-        r"\[live-eval\] telem: state=(\d+) gA2=([+-]?\d+)\(rms=(\d+) pk=(\d+)\) "
-        r"gA3=([+-]?\d+)\(rms=(\d+) pk=(\d+)\) nco=([+-]?\d+)Hz cfo=([+-]?\d+)Hz "
-        r"coh=(\d+)/1024 slip=([+-]?\d+)\(cnt=(\d+) rev=(\d+)\) agc=(\d+) ovr=(\d+)",
+    m_tm4 = re.search(
+        r"\[live-eval\] telem: state=(\d+) "
+        r"A0=([+-]?\d+)dB\(rms=(\d+) pk=(\d+)\) A1=([+-]?\d+)dB\(rms=(\d+) pk=(\d+)\) "
+        r"A2=([+-]?\d+)dB\(rms=(\d+) pk=(\d+)\) A3=([+-]?\d+)dB\(rms=(\d+) pk=(\d+)\) "
+        r"clip=(0x[0-9a-fA-F]+) share=(\d+)/(\d+)/(\d+)/(\d+) cp=(\d+)us\((\d+)\) "
+        r"nco=([+-]?\d+)Hz cfo=([+-]?\d+)Hz coh=(\d+)/1024 slip=([+-]?\d+)\(cnt=(\d+) rev=(\d+)\) "
+        r"agc=(\d+) ovr=(\d+)",
         out,
     )
-    if m_tm:
+    if m_tm4:
         m["telem"] = {
-            "state": int(m_tm.group(1)),
-            "gA2": int(m_tm.group(2)),
-            "rms_a2": int(m_tm.group(3)),
-            "pk_a2": int(m_tm.group(4)),
-            "gA3": int(m_tm.group(5)),
-            "rms_a3": int(m_tm.group(6)),
-            "pk_a3": int(m_tm.group(7)),
-            "nco_hz": int(m_tm.group(8)),
-            "cfo_hz": int(m_tm.group(9)),
-            "coh": int(m_tm.group(10)),
-            "slip": int(m_tm.group(11)),
-            "slip_cnt": int(m_tm.group(12)),
-            "slip_rev": int(m_tm.group(13)),
-            "agc": int(m_tm.group(14)),
-            "ovr": int(m_tm.group(15)),
+            "ants": 4,
+            "state": int(m_tm4.group(1)),
+            "gA0": int(m_tm4.group(2)), "rms_a0": int(m_tm4.group(3)), "pk_a0": int(m_tm4.group(4)),
+            "gA1": int(m_tm4.group(5)), "rms_a1": int(m_tm4.group(6)), "pk_a1": int(m_tm4.group(7)),
+            "gA2": int(m_tm4.group(8)), "rms_a2": int(m_tm4.group(9)), "pk_a2": int(m_tm4.group(10)),
+            "gA3": int(m_tm4.group(11)), "rms_a3": int(m_tm4.group(12)), "pk_a3": int(m_tm4.group(13)),
+            "clip_mask": int(m_tm4.group(14), 16),
+            "share": (int(m_tm4.group(15)), int(m_tm4.group(16)), int(m_tm4.group(17)), int(m_tm4.group(18))),
+            "cp_us": int(m_tm4.group(19)),
+            "cp_builds": int(m_tm4.group(20)),
+            "nco_hz": int(m_tm4.group(21)),
+            "cfo_hz": int(m_tm4.group(22)),
+            "coh": int(m_tm4.group(23)),
+            "slip": int(m_tm4.group(24)),
+            "slip_cnt": int(m_tm4.group(25)),
+            "slip_rev": int(m_tm4.group(26)),
+            "agc": int(m_tm4.group(27)),
+            "ovr": int(m_tm4.group(28)),
         }
+    else:
+        m_tm = re.search(
+            r"\[live-eval\] telem: state=(\d+) gA2=([+-]?\d+)\(rms=(\d+) pk=(\d+)\) "
+            r"gA3=([+-]?\d+)\(rms=(\d+) pk=(\d+)\)(?: clip=0x[0-9a-fA-F]+ cp=\d+us\(\d+\))? "
+            r"nco=([+-]?\d+)Hz cfo=([+-]?\d+)Hz "
+            r"coh=(\d+)/1024 slip=([+-]?\d+)\(cnt=(\d+) rev=(\d+)\) agc=(\d+) ovr=(\d+)",
+            out,
+        )
+        if m_tm:
+            m["telem"] = {
+                "ants": 2,
+                "state": int(m_tm.group(1)),
+                "gA2": int(m_tm.group(2)),
+                "rms_a2": int(m_tm.group(3)),
+                "pk_a2": int(m_tm.group(4)),
+                "gA3": int(m_tm.group(5)),
+                "rms_a3": int(m_tm.group(6)),
+                "pk_a3": int(m_tm.group(7)),
+                "nco_hz": int(m_tm.group(8)),
+                "cfo_hz": int(m_tm.group(9)),
+                "coh": int(m_tm.group(10)),
+                "slip": int(m_tm.group(11)),
+                "slip_cnt": int(m_tm.group(12)),
+                "slip_rev": int(m_tm.group(13)),
+                "agc": int(m_tm.group(14)),
+                "ovr": int(m_tm.group(15)),
+            }
 
     m_qa = re.search(
         r"\[video-qa\] frames=(\d+) splash=(\d+) y_std=([0-9.]+) spat_r=([+-]?[0-9.]+) "
@@ -333,7 +366,7 @@ def main() -> int:
     ap.add_argument("--view-bin", default=None, help="Device path to open_ofdm_view (auto-detected if omitted).")
     ap.add_argument("-f", "--freq", type=int, default=5917, help="Channel frequency in MHz (default: 5917 = R8).")
     ap.add_argument("--band", choices=("wide", "narrow"), default="wide", help="OFDM band (default: wide).")
-    ap.add_argument("--ant", type=int, choices=(1, 2), default=2, help="Number of RX antennas (default: 2).")
+    ap.add_argument("--ant", type=int, choices=(1, 2, 4), default=2, help="Number of RX antennas (default: 2; 4 implies --l1c-lite).")
     ap.add_argument("--gain", type=int, default=12, help="Initial RF gain dB (default: 12).")
     ap.add_argument("--nco", type=int, choices=(0, 1), default=1, help="Enable +500 kHz RXDFE NCO (default: 1).")
     ap.add_argument("--iqmc", type=int, choices=(0, 1, 2), default=None, help="IQMC mode: 0=off, 1=AUTO_IQMC, 2=neutral (default: view default = 2).")
@@ -374,7 +407,7 @@ def main() -> int:
         "live-eval",
         f"--freq {args.freq}",
         f"--band {args.band}",
-        "--ant2" if args.ant == 2 else "--ant1",
+        "--ant4" if args.ant == 4 else ("--ant2" if args.ant == 2 else "--ant1"),
         f"--gain {args.gain}",
         f"--nco {args.nco}",
         f"--sec {args.sec:.2f}",
@@ -476,12 +509,26 @@ def main() -> int:
         )
     if "telem" in m and isinstance(m["telem"], dict):
         tm = m["telem"]
-        print(
-            f"[TELEM]   state={tm['state']} gA2={tm['gA2']:+d}dB(rms={tm['rms_a2']} pk={tm['pk_a2']}) "
-            f"gA3={tm['gA3']:+d}dB(rms={tm['rms_a3']} pk={tm['pk_a3']}) | "
-            f"nco={tm['nco_hz']:+d}Hz cfo={tm['cfo_hz']:+d}Hz coh={tm['coh']}/1024 "
-            f"slip={tm['slip']:+d}(cnt={tm['slip_cnt']} rev={tm['slip_rev']}) agc={tm['agc']}"
-        )
+        if tm.get("ants") == 4:
+            sh = tm["share"]
+            print(
+                f"[TELEM]   state={tm['state']} "
+                f"A0={tm['gA0']:+d}dB(rms={tm['rms_a0']} pk={tm['pk_a0']}) "
+                f"A1={tm['gA1']:+d}dB(rms={tm['rms_a1']} pk={tm['pk_a1']}) "
+                f"A2={tm['gA2']:+d}dB(rms={tm['rms_a2']} pk={tm['pk_a2']}) "
+                f"A3={tm['gA3']:+d}dB(rms={tm['rms_a3']} pk={tm['pk_a3']}) | "
+                f"clip=0x{tm['clip_mask']:x} share={sh[0]}/{sh[1]}/{sh[2]}/{sh[3]} "
+                f"cp={tm['cp_us']}us({tm['cp_builds']}) | "
+                f"nco={tm['nco_hz']:+d}Hz cfo={tm['cfo_hz']:+d}Hz coh={tm['coh']}/1024 "
+                f"slip={tm['slip']:+d}(cnt={tm['slip_cnt']} rev={tm['slip_rev']}) agc={tm['agc']}"
+            )
+        else:
+            print(
+                f"[TELEM]   state={tm['state']} gA2={tm['gA2']:+d}dB(rms={tm['rms_a2']} pk={tm['pk_a2']}) "
+                f"gA3={tm['gA3']:+d}dB(rms={tm['rms_a3']} pk={tm['pk_a3']}) | "
+                f"nco={tm['nco_hz']:+d}Hz cfo={tm['cfo_hz']:+d}Hz coh={tm['coh']}/1024 "
+                f"slip={tm['slip']:+d}(cnt={tm['slip_cnt']} rev={tm['slip_rev']}) agc={tm['agc']}"
+            )
     if "clean_frames" in m:
         print(
             f"[STRETCH] longest_clean={m['longest_run_s']:.2f}s ({m['longest_run_frames']} frames @ "

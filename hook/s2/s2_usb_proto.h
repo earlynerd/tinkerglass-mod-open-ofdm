@@ -35,7 +35,7 @@
 #define S2_USB_OP_RXDFE_NCO_WRITE    19u /* a0=nco_step (0 & a1==0 restores stock), a1=force -> patches L1C 0x71016862 */
 #define S2_USB_OP_FFT_SLIP           20u /* mid-stream EP1 OUT: a0=(int32_t)delta_samps (adjusts FFT_STREAM rd_samp) */
 #define S2_USB_OP_SET_IQMC           21u /* a0=enable(0/1), a1=(w6<<16)|(w5&0xffff), a2=(w0<<16)|w4, a3=ant_mask(0=all) */
-#define S2_USB_OP_TELEM              22u /* query 80-byte live Sparrow2 OpenOFDM front-end telemetry (extra_len=80) */
+#define S2_USB_OP_TELEM              22u /* query 128-byte live Sparrow2 OpenOFDM front-end telemetry (extra_len=128) */
 #define S2_USB_OP_AUTO_IQMC          23u /* local SHARERAM Gram-Schmidt IQMC cal for ANT2+ANT3 -> programs 0x731948f0 */
 #define S2_USB_OP_DEMOD_STREAM       24u /* Phase C autonomous 2-ant MRC demod -> 480 B/sym packed cells (12.2 MB/s) */
 #define S2_USB_OP_DEMOD_BATCH        25u /* Phase C zero-VTX silicon loopback: feed 2-ant IQ -> demod -> 480 B/sym */
@@ -95,18 +95,32 @@ struct s2_ofdm_telem {
     uint32_t dsp_us;        /* +0x40: last 32-sym batch DSP+DDMA time (us) */
     uint32_t agc_updates;   /* +0x44: total AGC gain latch updates */
     uint32_t lna_switches;  /* +0x48: total LNA +8<->+9 boundary switches */
-    uint32_t chunks_sent;   /* +0x4c: total 32-sym FFT chunks streamed */
+    uint32_t chunks_sent;   /* +0x4c: total 32-sym FFT/demod chunks streamed */
+    /* Phase D 4-antenna + CP async MRC extensions (+0x50..+0x7f, total 128 B) */
+    int32_t  gain_a0;       /* +0x50: ANT0 live gain_db (-15..+45) */
+    int32_t  gain_a1;       /* +0x54: ANT1 live gain_db (-15..+45) */
+    uint32_t rms_a0;        /* +0x58: ANT0 RMS LSB */
+    uint32_t rms_a1;        /* +0x5c: ANT1 RMS LSB */
+    uint32_t peak_a0;       /* +0x60: ANT0 peak LSB */
+    uint32_t peak_a1;       /* +0x64: ANT1 peak LSB */
+    uint32_t ant_mask;      /* +0x68: active antenna mask (0x04/0x08/0x0c/0x0f) */
+    uint32_t clip_mask;     /* +0x6c: 4-bit clipping-excluded antenna mask */
+    uint32_t cp_build_us;   /* +0x70: latest CP Viterbi+MRC weight build duration (us) */
+    uint32_t cp_builds;     /* +0x74: total CP MRC weight builds completed */
+    uint32_t share_q8;      /* +0x78: packed 4 x uint8 MRC combining share [0..255] (ANT0..ANT3) */
+    uint32_t reserved_d1;   /* +0x7c: reserved */
 };
 
-_Static_assert(sizeof(struct s2_ofdm_telem) == 80u, "s2_ofdm_telem size");
+_Static_assert(sizeof(struct s2_ofdm_telem) == 128u, "s2_ofdm_telem size");
 
-/* Phase C compact per-OFDM-symbol demodulated output packet (480 B/sym = 12.27 MB/s @ 25,568 sym/s;
+/* Phase C/D compact per-OFDM-symbol demodulated output packet (480 B/sym = 12.27 MB/s @ 25,568 sym/s;
  * 32 symbols = 15,360 B = exact 15 x 1024 B USB 3.0 burst, zero ZLP, 8.5x smaller than FFT stream!). */
 #define S2_OFDM_SYM_PKT_MAGIC         0x5348u /* "SH" */
 #define S2_OFDM_SYM_FLAG_GOOD         (1u << 0)
 #define S2_OFDM_SYM_FLAG_2ANT_MRC     (1u << 1)
 #define S2_OFDM_SYM_FLAG_LOCK_RESET   (1u << 2)
 #define S2_OFDM_SYM_FLAG_SKIP         (1u << 3) /* first packet after a catch-up or skip-ahead bank jump */
+#define S2_OFDM_SYM_FLAG_4ANT_MRC     (1u << 4) /* 4-antenna per-subcarrier CEVA-XC MRC active */
 
 struct s2_ofdm_sym_pkt {
     uint16_t magic;       /* +0x00: S2_OFDM_SYM_PKT_MAGIC (0x5348) */

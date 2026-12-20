@@ -15,10 +15,35 @@
 #include "s2/s2_cm7.h"
 #include "s2/s2_ipc.h"
 #include "s2/s2_l1c_amt.h"
-#include "s2/s2_rxdfe.h" 
+#include "s2/s2_l1c_amt_lite.h"
+#include "s2/s2_rxdfe.h"
+#include "s2/s2_cp_mrc.h"
 
 __attribute__((section(".mailbox"), aligned(4)))
 static struct s2_cp_mailbox g_mbox;
+
+__attribute__((section(".mrc_ctrl"), aligned(4)))
+static struct s2_cp_mrc_ctrl g_mrc_ctrl;
+
+__attribute__((section(".csi_snap"), aligned(4)))
+static struct s2_csi_snap g_csi_snap;
+
+static struct s2_cp_mrc_engine g_mrc_eng;
+static uint32_t g_mrc_last_seq;
+static uint32_t g_mrc_pending_build;
+static uint32_t g_mrc_pending_rebake;
+static uint32_t g_mrc_abort_build;
+static uint32_t g_mrc_pb_clip_mask;
+static uint32_t g_mrc_pb_freq_khz;
+static int32_t  g_mrc_pb_nco_hz;
+static int32_t  g_mrc_pb_gain_db[4];
+static uint32_t g_mrc_pb_rms[4];
+static float    g_mrc_pb_noise[4];
+static float    g_mrc_pb_avg_g;
+static int32_t  g_mrc_pb_bake_acc;
+static uint32_t g_mrc_pb_sym_idx;
+static float    g_mrc_pb_pref_re[4][24];
+static float    g_mrc_pb_pref_im[4][24];
 
 /* CP-owned IPC ch 20 (L1C -> CP) descriptor & 1024 B ring in CP local DTCM (0x200xxxxx) */
 static struct s2_ipc_desc g_ch20_desc __attribute__((aligned(8)));
@@ -653,19 +678,185 @@ static void handle_command(uint32_t seq)
     cm7_dsb();
 }
 
+static void cp_mrc_snapshot_build_args(uint32_t flags)
+{
+    g_mrc_pending_build  = 1u;
+    g_mrc_pending_rebake = ((flags & S2_CP_MRC_REQ_BUILD) == 0u) ? 1u : 0u;
+    g_mrc_pb_clip_mask   = g_mrc_ctrl.req_clip_mask;
+    g_mrc_pb_freq_khz    = g_mrc_ctrl.req_freq_khz;
+    g_mrc_pb_nco_hz      = g_mrc_ctrl.req_nco_hz;
+    g_mrc_pb_avg_g       = g_mrc_ctrl.req_avg_g;
+    g_mrc_pb_bake_acc    = g_mrc_ctrl.req_bake_acc;
+    g_mrc_pb_sym_idx     = g_mrc_ctrl.req_sym_in_end;
+    for (uint32_t a = 0u; a < S2_CP_MRC_MAX_ANTS; a++) {
+        g_mrc_pb_gain_db[a] = g_mrc_ctrl.req_gain_db[a];
+        g_mrc_pb_rms[a]     = g_mrc_ctrl.req_rms[a];
+        g_mrc_pb_noise[a]   = g_mrc_ctrl.req_noise[a];
+        if (!g_mrc_pending_rebake) {
+            for (int i = 0; i < 24; i++) {
+                g_mrc_pb_pref_re[a][i] = g_mrc_ctrl.req_pref_re[a][i];
+                g_mrc_pb_pref_im[a][i] = g_mrc_ctrl.req_pref_im[a][i];
+            }
+        }
+    }
+}
+
+/* Cooperative fast-path ingest: safe to call both from main() and mid-build poll_cb! */
+static void cp_mrc_poll_ingest(void *ctx)
+{
+    (void)ctx;
+    uint32_t seq = g_mrc_ctrl.req_seq;
+    if (seq == g_mrc_last_seq) return;
+    cm7_dsb();
+    g_mrc_last_seq = seq;
+
+    uint32_t flags = g_mrc_ctrl.req_flags;
+    if (flags & S2_CP_MRC_REQ_RESET) {
+        s2_cp_mrc_engine_reset(&g_mrc_eng,
+                               g_mrc_ctrl.req_ants,
+                               g_mrc_ctrl.req_sh,
+                               g_mrc_ctrl.req_track,
+                               g_mrc_ctrl.req_slip_mode,
+                               g_mrc_ctrl.req_level_mode);
+        g_mrc_abort_build   = 1u;
+        g_mrc_pending_build = 0u;
+    }
+    if (flags & S2_CP_MRC_REQ_SHIFT_REF) {
+        s2_cp_mrc_engine_shift_ref(&g_mrc_eng, g_mrc_ctrl.req_shift_samps);
+    }
+    if (flags & S2_CP_MRC_REQ_INGEST) {
+        uint32_t t0 = cm7_cycles();
+        uint32_t b  = g_mrc_ctrl.req_bank & 1u;
+        uint32_t ns = g_mrc_ctrl.req_n_syms;
+        if (ns > 4u) ns = 4u;
+        uint32_t gpre_addr  = S2_DEM_SRAM_GPRE(b);
+        uint32_t gpre_bytes = ns * s2_dem_gpre_sym_stride(g_mrc_eng.ants);
+        cm7_dcache_invalidate_range(gpre_addr, gpre_bytes);
+        uint32_t sym_idx[4];
+        uint8_t  use_full[4], pred_ph[4], ph[4];
+        float    c_in[4], g_in[4];
+        for (uint32_t f = 0u; f < ns; f++) {
+            sym_idx[f]  = g_mrc_ctrl.req_sym_idx[f];
+            use_full[f] = g_mrc_ctrl.req_use_full[f];
+            pred_ph[f]  = g_mrc_ctrl.req_pred_ph[f];
+            ph[f]       = g_mrc_ctrl.req_ph[f];
+            c_in[f]     = g_mrc_ctrl.req_c[f];
+            g_in[f]     = g_mrc_ctrl.req_g[f];
+        }
+        s2_cp_mrc_engine_ingest_bank(&g_mrc_eng, (const uint8_t *)(uintptr_t)gpre_addr,
+                                     ns, sym_idx, use_full, pred_ph, ph, c_in, g_in);
+        g_mrc_ctrl.last_ingest_cyc = cm7_cycles() - t0;
+        g_mrc_ctrl.ingest_cnt      = g_mrc_ctrl.ingest_cnt + 1u;
+    }
+    if (flags & (S2_CP_MRC_REQ_BUILD | S2_CP_MRC_REQ_REBAKE)) {
+        cp_mrc_snapshot_build_args(flags);
+    }
+
+    cm7_dsb();
+    g_mrc_ctrl.gpre_done_seq = seq;
+    if (!(flags & (S2_CP_MRC_REQ_BUILD | S2_CP_MRC_REQ_REBAKE))) {
+        g_mrc_ctrl.ack_seq = seq;
+    }
+    cm7_dsb();
+}
+
+static void cp_mrc_service(void)
+{
+    cp_mrc_poll_ingest((void *)0);
+    while (g_mrc_pending_build) {
+        int      rebake    = (int)g_mrc_pending_rebake;
+        uint32_t clip_mask = g_mrc_pb_clip_mask;
+        uint32_t freq_khz  = g_mrc_pb_freq_khz;
+        int32_t  nco_hz    = g_mrc_pb_nco_hz;
+        float    avg_g     = g_mrc_pb_avg_g;
+        int32_t  bake_acc  = g_mrc_pb_bake_acc;
+        uint32_t sym_idx   = g_mrc_pb_sym_idx;
+        int32_t  gain_db[4];
+        uint32_t rms[4];
+        float    noise[4];
+        float    pref_re[4][24];
+        float    pref_im[4][24];
+        for (uint32_t a = 0u; a < S2_CP_MRC_MAX_ANTS; a++) {
+            gain_db[a] = g_mrc_pb_gain_db[a];
+            rms[a]     = g_mrc_pb_rms[a];
+            noise[a]   = g_mrc_pb_noise[a];
+            for (int i = 0; i < 24; i++) {
+                pref_re[a][i] = g_mrc_pb_pref_re[a][i];
+                pref_im[a][i] = g_mrc_pb_pref_im[a][i];
+            }
+        }
+        g_mrc_pending_build = 0u;
+        g_mrc_abort_build   = 0u;
+
+        uint32_t next_slot = (g_mrc_ctrl.w_gen == 0u) ? 0u : (g_mrc_ctrl.w_slot ^ 1u);
+        uint32_t w_addr    = S2_DEM_SRAM_WBUF(next_slot);
+        uint32_t w_bytes   = g_mrc_eng.ants * 4096u;
+        uint32_t t0        = cm7_cycles();
+
+        g_mrc_ctrl.active_build = 1u;
+        s2_cp_mrc_engine_build_weights(&g_mrc_eng, rebake, avg_g, clip_mask, noise,
+                                       pref_re, pref_im,
+                                       (int16_t *)(uintptr_t)w_addr,
+                                       cp_mrc_poll_ingest, (void *)0);
+        g_mrc_ctrl.active_build = 0u;
+
+        if (!g_mrc_abort_build) {
+            cm7_dcache_clean_range(w_addr, w_bytes);
+            uint32_t cyc = cm7_cycles() - t0;
+            uint32_t new_gen = g_mrc_ctrl.w_gen + 1u;
+
+            if (!rebake) {
+                s2_cp_mrc_write_csi_snap(&g_csi_snap, &g_mrc_eng, new_gen, sym_idx,
+                                         freq_khz, nco_hz, clip_mask, gain_db, noise, rms);
+            }
+
+            g_mrc_ctrl.w_slot         = next_slot;
+            g_mrc_ctrl.w_g_baked      = g_mrc_eng.g_baked;
+            g_mrc_ctrl.w_bake_acc     = bake_acc;
+            g_mrc_ctrl.w_sc_ratio     = g_mrc_eng.last_w_ratio;
+            g_mrc_ctrl.w_mean_last    = g_mrc_eng.w_mean_last;
+            g_mrc_ctrl.w_agree_coh    = g_mrc_eng.agree_coh;
+            g_mrc_ctrl.w_used_mask    = g_mrc_eng.used_mask;
+            for (uint32_t a = 0u; a < S2_CP_MRC_MAX_ANTS; a++) {
+                g_mrc_ctrl.w_share[a] = g_mrc_eng.share[a];
+            }
+            g_mrc_ctrl.last_build_cyc = cyc;
+            if (cyc > g_mrc_ctrl.max_build_cyc) g_mrc_ctrl.max_build_cyc = cyc;
+            g_mrc_ctrl.build_cnt      = g_mrc_ctrl.build_cnt + 1u;
+            cm7_dsb();
+            g_mrc_ctrl.w_gen          = new_gen;
+            g_mrc_ctrl.ack_seq        = g_mrc_last_seq;
+            cm7_dsb();
+        }
+    }
+}
+
 int main(void)
 {
     s2_cp_mpu_init_sdk();
 
     uint32_t *p = (uint32_t *)&g_mbox;
-    for (uint32_t i = 0u; i < sizeof(g_mbox) / sizeof(uint32_t); i++) {
-        p[i] = 0u;
-    }
+    for (uint32_t i = 0u; i < sizeof(g_mbox) / sizeof(uint32_t); i++) p[i] = 0u;
+    uint32_t *mc = (uint32_t *)&g_mrc_ctrl;
+    for (uint32_t i = 0u; i < sizeof(g_mrc_ctrl) / sizeof(uint32_t); i++) mc[i] = 0u;
+    uint32_t *cs = (uint32_t *)&g_csi_snap;
+    for (uint32_t i = 0u; i < sizeof(g_csi_snap) / sizeof(uint32_t); i++) cs[i] = 0u;
 
     cm7_dwt_init();
-    cp_ipc_init_ch20();
 
-    g_mbox.version    = 2u;
+    /* Detect L1C AMT Lite mode: skip stock L1C IPC ch19/20/21 so CP never touches l1c_ofdm DTCM! */
+    const uint32_t lite_mode = s2_amt_lite_active();
+    if (!lite_mode) {
+        cp_ipc_init_ch20();
+    }
+
+    g_mrc_ctrl.ready  = 1u;
+    cm7_dsb();
+    g_mrc_ctrl.magic  = S2_CP_MRC_MAGIC;
+    g_csi_snap.magic  = S2_CSI_SNAP_MAGIC;
+    g_csi_snap.version = S2_CSI_SNAP_VERSION;
+
+    g_mbox.version    = 3u;
     g_mbox.heartbeat  = 1u;
     g_mbox.dwt_cyccnt = cm7_cycles();
     cm7_dsb();
@@ -674,8 +865,14 @@ int main(void)
 
     uint32_t last_seq = 0u;
     for (;;) {
-        cp_ipc_poll_handshake();
-        if (g_mbox.ipc_ready) {
+        cp_mrc_service();
+
+        if (!lite_mode && !g_mrc_ctrl.active) {
+            cp_ipc_poll_handshake();
+            if (g_mbox.ipc_ready) {
+                cp_ipc_drain_ch20();
+            }
+        } else if (!lite_mode && g_mbox.ipc_ready) {
             cp_ipc_drain_ch20();
         }
 
@@ -688,6 +885,8 @@ int main(void)
         g_mbox.heartbeat  = g_mbox.heartbeat + 1u;
         g_mbox.dwt_cyccnt = cm7_cycles();
         cm7_dsb();
-        cm7_delay_cycles(4000u);
+        if (!g_mrc_ctrl.active) {
+            cm7_delay_cycles(4000u);
+        }
     }
 }

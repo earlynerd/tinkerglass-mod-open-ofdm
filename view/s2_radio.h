@@ -11,6 +11,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include "../hook/s2/s2_usb_proto.h"
+#include "../hook/s2/s2_cp_mrc.h"
 
 #define S2_DEMOD_CHUNK_SYMS 32u
 #define S2_DEMOD_CHUNK_SZ   (S2_DEMOD_CHUNK_SYMS * sizeof(struct s2_ofdm_sym_pkt)) /* 15,360 B */
@@ -68,9 +69,12 @@ int s2_radio_gain(int gain_db, int two_ant);
 const struct s2_ofdm_sym_pkt *s2_radio_next(int timeout_ms, size_t *out_count);
 void s2_radio_done(void);
 
-/* Read current host + AP telemetry snapshot. */
+/* Read current host + AP telemetry snapshot (128 B including 4-ant RMS/peak/gain/clip/CP stats). */
 void s2_radio_stats(s2_radio_stats_t *out);
 int  s2_radio_telem(struct s2_ofdm_telem *out);
+
+/* Read seqlock-stamped 4-antenna unweighted comb-pilot CSI snapshot from CP DTCM (0x70201000). */
+int  s2_radio_csi_snap(struct s2_csi_snap *out);
 
 /* Stop streaming cleanly (mid-stream stop + URB reap + final AP stats query). */
 void s2_radio_stop(void);
@@ -83,7 +87,7 @@ typedef struct {
     const char *out_path;     /* file path or "-" for stdout */
     const char *boot_path;
     const char *rpc_path;
-    int         ants;         /* 1 or 2 */
+    int         ants;         /* 1, 2, or 4 (4 = 4x8-bit packed IQ) */
     double      offset_hz;    /* coarse capture LO offset (default -487000.0) */
     uint32_t    max_syms;     /* 0 = auto from dur_sec or full file */
     uint32_t    loop_syms;    /* exact symbol count per loop wrap (0 = full file) */
