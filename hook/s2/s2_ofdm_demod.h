@@ -304,6 +304,7 @@ struct s2_ofdm_demod {
 
     /* Power normalization & timing/CFO loop telemetry */
     float    pow_avg;
+    float    bpwr_ref;                  /* slow-smoothed raw band power reference (updated on full gather) */
     float    last_w_sc;
     float    last_w_ratio;
     float    g_baked;
@@ -1890,7 +1891,9 @@ static S2_DEMOD_NOINLINE void s2_ofdm_demod_pre_mrc_gathered_n(struct s2_ofdm_de
         for (int b = 1; b < 4; b++) {
             if (bsum[b] > bsum[meas]) meas = b;
         }
+        /* Update slow raw band-power scale reference (used by prep_slice_dg with full-band z_post) */
         bpwr_est = (bsum[0] + bsum[1] + bsum[2] + bsum[3]) * (889.0f / 112.0f);
+        d->bpwr_ref = (d->bpwr_ref > 0.0f) ? (d->bpwr_ref + 0.125f * (bpwr_est - d->bpwr_ref)) : bpwr_est;
         if (good) {
             int off = (int)(((uint32_t)meas + d->sym_in) & 3u);
             for (int o = 0; o < 4; o++) {
@@ -1946,20 +1949,9 @@ static S2_DEMOD_NOINLINE void s2_ofdm_demod_pre_mrc_gathered_n(struct s2_ofdm_de
         }
         if (!gathered_full) bpwr_est = bp_acc * (889.0f / 28.0f);
     } else if (!gathered_full) {
-        /* 5 contiguous comb bins gi=35..39 sit inside the SAME 32B cache line as DC bins 32..34! */
-        uint32_t bp_lo = 0u, bp_hi = 0u;
-        for (int a = 0; a < na; a++) {
-            if (!(act_mask & (1u << (uint32_t)a))) continue;
-            const uint32_t *gw = (const uint32_t *)(const void *)g_ptrs[a];
-            for (int gi = 35; gi < 40; gi++) {
-                uint32_t w = gw[gi];
-                uint32_t p = (uint32_t)s2_smuad(w, w);
-                uint32_t n = bp_lo + p;
-                if (n < bp_lo) bp_hi++;
-                bp_lo = n;
-            }
-        }
-        bpwr_est = ((float)bp_hi * 4294967296.0f + (float)bp_lo) * (kS2 * (889.0f / 5.0f));
+        /* When post-MRC is active, prep_slice_dg computes exact 40-bin full-band data loudness
+         * (pw_q8 / pow_avg * bpwr_ref) with zero extra cache lines; fallback to bpwr_ref before lock. */
+        bpwr_est = d->bpwr_ref;
     }
 
     int g_moved  = (good && was_good && s2_fabsf(g - (d->g_baked + d->g_frame)) > 0.0040f) ? 1 : 0;
@@ -2144,7 +2136,9 @@ static S2_DEMOD_NOINLINE void s2_ofdm_demod_prep_slice_dg(struct s2_ofdm_demod *
     }
 
     /* Convert Q0 power to Q8^2 units (x 65536) to stay unit-identical with d->pow_avg */
-    float pw_q8 = ((float)pw_u32 * 65536.0f) * (1.0f / (float)S2_OFDM_POST_DATA_N);
+    float pw_q8  = ((float)pw_u32 * 65536.0f) * (1.0f / (float)S2_OFDM_POST_DATA_N);
+    float bp_out = (d->pow_avg > 1.0f && d->bpwr_ref > 0.0f)
+                 ? ((pw_q8 / d->pow_avg) * d->bpwr_ref) : bpwr;
     /* S2_DEMOD_LEVEL: two consecutive good symbols > 3 dB off pow_avg snap immediately */
     const int step = d->level && good && d->pow_avg > 1.0f &&
                      (pw_q8 > 2.0f * d->pow_avg || 2.0f * pw_q8 < d->pow_avg);
@@ -2173,7 +2167,7 @@ static S2_DEMOD_NOINLINE void s2_ofdm_demod_prep_slice_dg(struct s2_ofdm_demod *
     pkt->sym_idx   = sym_idx;
     pkt->inner_q15 = (uint16_t)((in_q15 > 65535u) ? 65535u : in_q15);
     pkt->evm_q15   = (uint16_t)((ev_q15 > 65535u) ? 65535u : ev_q15);
-    pkt->band_pwr  = bpwr;
+    pkt->band_pwr  = bp_out;
     pkt->reserved  = 0u;
 }
 

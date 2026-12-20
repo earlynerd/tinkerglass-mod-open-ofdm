@@ -378,8 +378,9 @@ int s2_radio_tune(int freq_mhz, int band_narrow, int two_ant, int gain_db, int u
                 return -1;
             }
         }
+        const uint32_t lo_off_khz = (uint32_t)radio_s2_lo_khz();
         if (s2_rpc(g_s2.fd, S2_USB_OP_AMT_LITE, S2_AMT_LITE_CONFIGURE,
-                   (uint32_t)freq_mhz * 1000u, ant_mask, (uint32_t)(int32_t)gain_db, &rsp, NULL, 0u) != 0 ||
+                   (uint32_t)freq_mhz * 1000u, ant_mask | (lo_off_khz << 16), (uint32_t)(int32_t)gain_db, &rsp, NULL, 0u) != 0 ||
             rsp.status != 0u) {
             fprintf(stderr, "s2_radio: AMT Lite CONFIGURE(%d MHz) failed st=0x%08x\n", freq_mhz, rsp.status);
             return -1;
@@ -606,7 +607,7 @@ int s2_radio_start(int two_ant, int auto_fe) {
                          ? ((uint32_t)g_s2_opts.track & S2_DEMOD_TRACK_MASK)
                          : ((n_ants >= 2) ? (S2_DEMOD_TRACK_XSIGN | S2_DEMOD_TRACK_RECOVER)
                                           : (2u | S2_DEMOD_TRACK_RECOVER));
-    const int dc_hole = (!g_s2.amt_lite && radio_s2_lo_khz() < 250) ? 1 : 0;
+    const int dc_hole = (radio_s2_lo_khz() < 250) ? 1 : 0;
     const int do_hold = (g_s2_opts.gain_hold_db != S2_GAIN_HOLD_OFF) ? 1 : 0;
     uint32_t a0 = ant_mask
                 | S2_FFT_FLAG_SHL3
@@ -789,6 +790,17 @@ static uint32_t s2_read32(int fd, uint32_t addr) {
         return rsp.v0;
     }
     return 0u;
+}
+
+int s2_radio_read32(uint32_t addr, uint32_t *out) {
+    if (!out || g_s2.fd < 0 || g_s2.streaming) return -1;
+    struct s2_usb_rsp rsp;
+    memset(&rsp, 0, sizeof rsp);
+    if (s2_rpc(g_s2.fd, S2_USB_OP_READ32, addr, 0u, 0u, 0u, &rsp, NULL, 0u) != 0 || rsp.status != 0u) {
+        return -1;
+    }
+    *out = rsp.v0;
+    return 0;
 }
 
 int s2_radio_demod_batch(const s2_demod_batch_cfg_t *cfg) {

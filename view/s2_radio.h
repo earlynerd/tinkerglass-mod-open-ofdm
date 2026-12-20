@@ -76,6 +76,9 @@ int  s2_radio_telem(struct s2_ofdm_telem *out);
 /* Read seqlock-stamped 4-antenna unweighted comb-pilot CSI snapshot from CP DTCM (0x70201000). */
 int  s2_radio_csi_snap(struct s2_csi_snap *out);
 
+/* Read a single 32-bit word from Sparrow2 global address space while stopped (diagnostics). */
+int  s2_radio_read32(uint32_t addr, uint32_t *out);
+
 /* Stop streaming cleanly (mid-stream stop + URB reap + final AP stats query). */
 void s2_radio_stop(void);
 

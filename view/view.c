@@ -1410,6 +1410,38 @@ static int run_live_eval_s2(int freq_mhz, ofdm_band_t band, int two_ant, int gai
                     tm.agc_updates, tm.overruns);
         }
     }
+    struct s2_csi_snap csi;
+    if (s2_radio_csi_snap(&csi) == 0) {
+        double h_rms[4] = { 0.0, 0.0, 0.0, 0.0 };
+        for (int a = 0; a < 4; a++) {
+            double acc = 0.0;
+            for (int k = 0; k < 112; k++) {
+                uint32_t hw = csi.h_comb_q15[a][k];
+                double hr = (double)(int16_t)(hw & 0xffffu);
+                double hi = (double)(int16_t)(hw >> 16);
+                acc += hr * hr + hi * hi;
+            }
+            h_rms[a] = sqrt(acc / 112.0);
+        }
+        fprintf(stderr,
+                "[live-eval] csi-snap: gen=%u sym=%u freq=%ukHz nco=%+dHz ants=%u sh=%d clip=0x%x h_rms=%.0f/%.0f/%.0f/%.0f\n",
+                csi.w_gen, csi.sym_idx, csi.freq_khz, csi.nco_hz, csi.ants, csi.sh, csi.clip_mask,
+                h_rms[0], h_rms[1], h_rms[2], h_rms[3]);
+    }
+    {
+        uint32_t fr[10] = { 0 };
+        if (s2_radio_read32(0x733f0200u, &fr[0]) == 0 && fr[0] == 0x53324652u) {
+            for (int i = 1; i < 10; i++) (void)s2_radio_read32(0x733f0200u + (uint32_t)(i * 4), &fr[i]);
+            if (fr[1] != 0xffffffffu) {
+                const char *kind = (fr[3] & 0x80000000u) ? "lap_us" : ((fr[3] & 0x40000000u) ? "wait_lag" : "lag");
+                fprintf(stderr, "[live-eval] ovr-diag: first_k=%u b=%u %s=%u rd=%u wr=%u gj=%u pi_slips=%u skips=%u restarts=%u\n",
+                        fr[1], fr[2], kind, fr[3] & 0x3fffffffu, fr[4], fr[5], fr[6], fr[7], fr[8], fr[9]);
+            } else {
+                fprintf(stderr, "[live-eval] ovr-diag: none gj=%u pi_slips=%u skips=%u restarts=%u\n",
+                        fr[6], fr[7], fr[8], fr[9]);
+            }
+        }
+    }
 
     ofdm_nv12_qa_set_duration_ms(&ectx.qa, elapsed_s * 1000.0);
     print_qa_summary(&ectx.qa, 1);
@@ -1501,6 +1533,39 @@ static int run_dsp_test(const char *ap_path, const char *cp_path, const char *l1
             const int16_t e2q = (int16_t)((int)raw8[8 * n + 5] << 4);
             const int16_t e3i = (int16_t)((int)raw8[8 * n + 6] << 4);
             const int16_t e3q = (int16_t)((int)raw8[8 * n + 7] << 4);
+            if (out02[4 * n + 0] != e0i || out02[4 * n + 1] != e0q ||
+                out02[4 * n + 2] != e2i || out02[4 * n + 3] != e2q ||
+                out13[4 * n + 0] != e1i || out13[4 * n + 1] != e1q ||
+                out13[4 * n + 2] != e3i || out13[4 * n + 3] != e3q) {
+                unp_mis++;
+            }
+        }
+        /* Also test OP_OFDM_UNPACK_4ANT with non-zero pre-NCO DC subtraction (a3 = 0x2A000 | 4) */
+        int16_t dc_buf[64];
+        const int16_t dc02[4] = { 43, -19, -7, 112 };
+        const int16_t dc13[4] = { -85, 64, 15, -31 };
+        for (int m = 0; m < 8; m++) {
+            for (int j = 0; j < 4; j++) {
+                dc_buf[4 * m + j]      = dc02[j];
+                dc_buf[32 + 4 * m + j] = dc13[j];
+            }
+        }
+        if (s2_radio_dsp_write(0x2A000u, dc_buf, sizeof dc_buf) < 0 ||
+            s2_radio_dsp_call(DSP_OP_OFDM_UNPACK_4ANT, 0x32000u, 0x2E000u, 0x2A004u, &unp_cyc) < 0 ||
+            s2_radio_dsp_read(0x2E000u, out02, sizeof out02) < 0 ||
+            s2_radio_dsp_read(0x30000u, out13, sizeof out13) < 0) {
+            fprintf(stderr, "dsp-test: OP_OFDM_UNPACK_4ANT+DC failed\n");
+            goto out;
+        }
+        for (int n = 0; n < 1024; n++) {
+            const int16_t e0i = (int16_t)(((int)raw8[8 * n + 0] << 4) - dc02[0]);
+            const int16_t e0q = (int16_t)(((int)raw8[8 * n + 1] << 4) - dc02[1]);
+            const int16_t e2i = (int16_t)(((int)raw8[8 * n + 4] << 4) - dc02[2]);
+            const int16_t e2q = (int16_t)(((int)raw8[8 * n + 5] << 4) - dc02[3]);
+            const int16_t e1i = (int16_t)(((int)raw8[8 * n + 2] << 4) - dc13[0]);
+            const int16_t e1q = (int16_t)(((int)raw8[8 * n + 3] << 4) - dc13[1]);
+            const int16_t e3i = (int16_t)(((int)raw8[8 * n + 6] << 4) - dc13[2]);
+            const int16_t e3q = (int16_t)(((int)raw8[8 * n + 7] << 4) - dc13[3]);
             if (out02[4 * n + 0] != e0i || out02[4 * n + 1] != e0q ||
                 out02[4 * n + 2] != e2i || out02[4 * n + 3] != e2q ||
                 out13[4 * n + 0] != e1i || out13[4 * n + 1] != e1q ||

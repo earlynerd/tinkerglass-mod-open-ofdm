@@ -228,10 +228,13 @@ def emit_sub_ofdm_unpack_4ant(asm: ca.CevaAsm, label: str = "sub_ofdm_unpack_4an
       a0 = raw_4x8b_dmem  (4B aligned, 8 KiB = 1024 x 8B samples)
       a1 = pair02_out_dmem (64B aligned, 8 KiB = 1024 x {ANT0,ANT2} int16)
       a2 = pair13_out_dmem (64B aligned, 8 KiB = 1024 x {ANT1,ANT3} int16)
-      a3 = shift           (0..8, e.g. 4 for int8 << 4 matching 12-bit RXDFE scale into FFT1024_2ANT)
+      a3 = (dc_dmem & ~0xf) | (shift & 0xf)
+           shift in 0..8 (e.g. 4 for int8 << 4);
+           optional 64B-aligned dc_dmem != 0 points to 128 B = {dc02[64B], dc13[64B]}
+           subtracted via VB.vsub16 after shift (eliminates 0 Hz RFIC DC/LO spur BEFORE NCO mix!).
 
-    Schedule: 11 pkts / 64 B (8 samples of all 4 chains) = 100% VB utilization, ZERO NOPs!
-    128 vectors -> ~1,450 pkts (~1.86 us/sym @ 780 MHz).
+    Schedule: 13 pkts / 64 B (8 samples of all 4 chains) = ZERO NOPs!
+    128 vectors -> ~1,710 pkts (~2.19 us/sym @ 780 MHz).
     """
     asm.label(label)
     asm.mov_d_to_r(0, 0)                  # r0 = raw_4x8b_dmem
@@ -239,20 +242,37 @@ def emit_sub_ofdm_unpack_4ant(asm: ca.CevaAsm, label: str = "sub_ofdm_unpack_4an
     asm.mov_d_to_r(2, 2)                  # r2 = pair13_out_dmem
     asm.mov32_r(0x40, "s0")               # s0 = 64 B
 
-    # Build vector byte masks in vi6 (0xFF000000) and vi7 (0x0000FF00) using vc0 temporarily
+    # Extract shift = a3 & 0xf -> a5, dc_dmem = a3 & ~0xf -> a6 (via shifts; 0 extra regs)
+    asm.shift(3, -4, 6, logical=True)     # a6 = a3 >> 4
     asm.mov32_d(0xFF000000, 0, unsigned=True)
-    asm.nop(4)
+    asm.nop(3)
+    asm.shift(6, 4, 6, logical=True)      # a6 = dc_dmem (a3 & ~0xf)
     asm.vmova_a0_vc0()
     asm.nop(2)
     asm.vfill(0, "vi6")                   # vi6 = 0xFF000000
+    asm.sub(3, 6, 5)                      # a5 = shift (a3 & 0xf)
     asm.mov32_d(0x0000FF00, 0, unsigned=True)
-    asm.nop(4)
+    asm.cmp_eq_zero(6, pr=0)              # pr0 = (dc_dmem == 0)
+    asm.nop(3)
     asm.vmova_a0_vc0()
-    asm.nop(2)
+    asm.mov_d_to_r(3, 6)                  # r3 = dc_dmem (valid when !pr0)
+    asm.nop(1)
     asm.vfill(0, "vi7")                   # vi7 = 0x0000FF00
+    asm.vmovi(0, 0)                       # vc0 = 0
+    asm.nop(1)
+    asm.br(f"{label}_nodc", cc="pr0")
+    asm.nop(2)
+    asm.vlddw(3, "vi5", mode="s0", unit=0)  # vi5 = dc02 (64 B)
+    asm.vlddw(3, "vi9", mode="s0", unit=0)  # vi9 = dc13 (64 B)
+    asm.br(f"{label}_dcrd")
+    asm.nop(2)
+    asm.label(f"{label}_nodc")
+    asm.vfill(0, "vi5")                   # vi5 = 0
+    asm.vfill(0, "vi9")                   # vi9 = 0
+    asm.label(f"{label}_dcrd")
 
     # Set vc0 = shift - 8 (arithmetic 16-bit right shift from Q8 -> Q(shift)), vc1=+8, vc2=-8, vc3=+16
-    asm.sub_imm(3, 8, 0)                  # a0 = shift - 8 (signed, in -8..0)
+    asm.sub_imm(5, 8, 0)                  # a0 = shift - 8 (signed, in -8..0)
     asm.vmovi(8, 1)                       # vc1 = +8
     asm.vmovi(-8, 2)                      # vc2 = -8
     asm.vmovi(16, 3)                      # vc3 = +16
@@ -278,8 +298,8 @@ def emit_sub_ofdm_unpack_4ant(asm: ca.CevaAsm, label: str = "sub_ofdm_unpack_4an
     asm.vadd32("vi3", "vi4", "vi11")                     # c1_q8[0] -> vi11
     asm.nop(2)                                           # ensure vi10/vi11 dist >= 3 & bkrep safe
 
-    # Steady-state 11 pkts / 64 B vector (126 iterations: vec 1..126; stores prev c0[k-1] & c1[k-1],
-    # computes c0_q8[k] & c1_q8[k], preloads vec[k+1] -> ZERO OOB reads!)
+    # Steady-state 13 pkts / 64 B vector (126 iterations: vec 1..126; shifts, subtracts DC, stores prev,
+    # computes cur c0_q8 & c1_q8, preloads vec[k+1] -> ZERO OOB reads, ZERO NOPs!)
     endl = f"{label}_end"
     asm.bkrep(endl)
     asm.vshift("vi0", 3, "vi1", logical=True)            # pkt 0: +16
@@ -288,15 +308,17 @@ def emit_sub_ofdm_unpack_4ant(asm: ca.CevaAsm, label: str = "sub_ofdm_unpack_4an
     asm.vshift("vi0", 2, "vi4", logical=True)            # pkt 3: -8
     asm.pkt(ca.enc_vb_vshiftw("vi10", 0, "vo0", logical=False),
             ca.enc_vlddw(0, "vi0", mode="s0", unit=1))   # pkt 4: prev c0 -> vo0 || load next V
-    asm.pkt(ca.enc_vb_alu("vand", "vi1", "vi6", "vi1"),
-            ca.enc_vstdw("vo0", 1, mode="s0"))           # pkt 5: Q_a << 24 || st prev c0 (2-cell vo0!)
+    asm.vand("vi1", "vi6", "vi1")                        # pkt 5: Q_a << 24
     asm.vand("vi2", "vi7", "vi2")                        # pkt 6: I_a << 8
-    asm.vand("vi4", "vi7", "vi4")                        # pkt 7: I_b << 8
+    asm.vsub16("vo0", "vi5", "vo0")                      # pkt 7: prev c0 -= dc02 (vo0 dist=3!)
     asm.vshiftw("vi11", 0, "vi8", logical=False)         # pkt 8: prev c1 -> vi8
-    asm.pkt(ca.enc_vb_alu("vadd32", "vi1", "vi2", "vi10"),
-            ca.enc_vstdw("vi8", 2, mode="s0"))           # pkt 9: cur c0_q8 || st prev c1 (2-cell vi8!)
+    asm.pkt(ca.enc_vb_alu("vand", "vi4", "vi7", "vi4"),
+            ca.enc_vstdw("vo0", 1, mode="s0"))           # pkt 9: I_b << 8 || st prev c0 (vo0 dist=2!)
+    asm.vadd32("vi1", "vi2", "vi10")                     # pkt 10: cur c0_q8
+    asm.vsub16("vi8", "vi9", "vi8")                      # pkt 11: prev c1 -= dc13 (vi8 dist=3!)
     asm.label(endl)
-    asm.vadd32("vi3", "vi4", "vi11")                     # pkt 10: cur c1_q8
+    asm.pkt(ca.enc_vb_alu("vadd32", "vi3", "vi4", "vi11"),
+            ca.enc_vstdw("vi8", 2, mode="s0"))           # pkt 12: cur c1_q8 || st prev c1 (vi8 dist=1, 2-cell!)
     asm.nop(2)                                           # SQ.bkrep required 2-NOP tail!
 
     # Clean tail for vector 127 (already in vi0, ZERO OOB read!) + store vec 126 & vec 127!
@@ -305,18 +327,24 @@ def emit_sub_ofdm_unpack_4ant(asm: ca.CevaAsm, label: str = "sub_ofdm_unpack_4an
     asm.vand("vi0", "vi6", "vi3")
     asm.vshift("vi0", 2, "vi4", logical=True)
     asm.vshiftw("vi10", 0, "vo0", logical=False)         # c0[126] -> vo0
-    asm.pkt(ca.enc_vb_alu("vand", "vi1", "vi6", "vi1"),
-            ca.enc_vstdw("vo0", 1, mode="s0"))           # st c0[126]
+    asm.vand("vi1", "vi6", "vi1")
     asm.vand("vi2", "vi7", "vi2")
-    asm.vand("vi4", "vi7", "vi4")
+    asm.vsub16("vo0", "vi5", "vo0")                      # c0[126] -= dc02
     asm.vshiftw("vi11", 0, "vi8", logical=False)         # c1[126] -> vi8
-    asm.pkt(ca.enc_vb_alu("vadd32", "vi1", "vi2", "vi10"),
-            ca.enc_vstdw("vi8", 2, mode="s0"))           # c0_q8[127] || st c1[126]
-    asm.vadd32("vi3", "vi4", "vi11")                     # c1_q8[127]
+    asm.pkt(ca.enc_vb_alu("vand", "vi4", "vi7", "vi4"),
+            ca.enc_vstdw("vo0", 1, mode="s0"))           # st c0[126]
+    asm.vadd32("vi1", "vi2", "vi10")                     # c0_q8[127]
+    asm.vsub16("vi8", "vi9", "vi8")                      # c1[126] -= dc13
+    asm.pkt(ca.enc_vb_alu("vadd32", "vi3", "vi4", "vi11"),
+            ca.enc_vstdw("vi8", 2, mode="s0"))           # c1_q8[127] || st c1[126]
     asm.nop(2)                                           # dist vi10 >= 3!
     asm.vshiftw("vi10", 0, "vo0", logical=False)         # c0[127] -> vo0
-    asm.pkt(ca.enc_vstdw("vo0", 1, mode="s0"),
-            ca.enc_vb_vshiftw("vi11", 0, "vi8", logical=False))  # st c0[127] || c1[127] -> vi8
+    asm.vshiftw("vi11", 0, "vi8", logical=False)         # c1[127] -> vi8
+    asm.nop(1)
+    asm.vsub16("vo0", "vi5", "vo0")                      # c0[127] -= dc02 (dist=3!)
+    asm.vsub16("vi8", "vi9", "vi8")                      # c1[127] -= dc13 (dist=3!)
+    asm.nop(1)
+    asm.vstdw("vo0", 1, mode="s0")                       # st c0[127]
     asm.vstdw("vi8", 2, mode="s0")                       # st c1[127]
     asm.nop(2)
     asm.ret()
@@ -1222,7 +1250,25 @@ def verify_ofdm_kernels() -> None:
                 e13 = struct.pack("<4h", s8[2] << sh, s8[3] << sh, s8[6] << sh, s8[7] << sh)
                 assert got02[k * 8 : k * 8 + 8] == e02, f"unpack_4ant pair02 mismatch @ k={k} sh={sh} off={align_off}"
                 assert got13[k * 8 : k * 8 + 8] == e13, f"unpack_4ant pair13 mismatch @ k={k} sh={sh} off={align_off}"
-    print(f"[PASS] sub_ofdm_unpack_4ant(1024x4, sh=0/4/7/8, unaligned): {steps_u:4d} pkts (~{steps_u/780.0:.2f} us @ 780 MHz), 0 mismatches! (code={len(pmem_u)} B)")
+    # Also verify pre-NCO Q15 DC subtraction (dc_dmem != 0)
+    dc02 = (43, -19, -7, 112)
+    dc13 = (-85, 64, 15, -31)
+    sim_dc = cs.CevaSim(words_u, base_addr=0x000002D0, strict_timing=True)
+    sim_dc.load_bytes(0x20000, struct.pack("<4I", 0x22000, 0x26000, 0x28000, 0x2A000 | 4))
+    sim_dc.load_bytes(0x2A000, struct.pack("<4h", *dc02) * 8 + struct.pack("<4h", *dc13) * 8)
+    sim_dc.load_bytes(0x22000, bytes(raw_bytes))
+    steps_dc = sim_dc.run(max_packets=20000)
+    got02 = sim_dc.dump_bytes(0x26000, 8192)
+    got13 = sim_dc.dump_bytes(0x28000, 8192)
+    for k in range(1024):
+        s8 = struct.unpack_from("<8b", raw_bytes, k * 8)
+        e02 = struct.pack("<4h", _wrap16((s8[0] << 4) - dc02[0]), _wrap16((s8[1] << 4) - dc02[1]),
+                          _wrap16((s8[4] << 4) - dc02[2]), _wrap16((s8[5] << 4) - dc02[3]))
+        e13 = struct.pack("<4h", _wrap16((s8[2] << 4) - dc13[0]), _wrap16((s8[3] << 4) - dc13[1]),
+                          _wrap16((s8[6] << 4) - dc13[2]), _wrap16((s8[7] << 4) - dc13[3]))
+        assert got02[k * 8 : k * 8 + 8] == e02, f"unpack_4ant+DC pair02 mismatch @ k={k}"
+        assert got13[k * 8 : k * 8 + 8] == e13, f"unpack_4ant+DC pair13 mismatch @ k={k}"
+    print(f"[PASS] sub_ofdm_unpack_4ant(1024x4, sh=0/4/7/8 + DC sub): {steps_dc:4d} pkts (~{steps_dc/780.0:.2f} us @ 780 MHz), 0 mismatches! (code={len(pmem_u)} B)")
 
     # ---- Test 7: sub_ofdm_mrc4_combine (1024 bins x 4 ants, single-pass) ----
     asm_m4 = ca.CevaAsm(0x000002D0)

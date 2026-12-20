@@ -21,7 +21,7 @@
 #define STAT_RING_SLOTS   16u
 #define DESC_WORDS        40u
 #define STAT_WORDS        36u
-#define QUEUE_TARGET      1u
+#define QUEUE_TARGET      4u
 
 #define IQ_RING_ADDR      S2_IQ_RING_SAFE_BASE /* 0x73280000 */
 #define IQ_RING_LEN       0x00080000u          /* 512 KiB circular I/Q ring */
@@ -237,7 +237,18 @@ enum s2_amt_lite_status s2_amt_lite_rxdfe_start(uint32_t ant_mask, uint32_t nco_
     start_modem_timer();
 
     for (unsigned lane = 0u; lane < RXDFE_NUM_LANES; lane++) {
-        if (g_active_mask & (1u << lane)) init_lane(lane, nco_step, resampler_step);
+        if (g_active_mask & (1u << lane)) {
+            init_lane(lane, nco_step, resampler_step);
+        } else {
+            uint32_t rst_bit = 1u << (lane + 1u);
+            S2_REG32(MDM_RST_BASE + 0xf0u) = rst_bit;
+            cm7_dsb();
+            S2_REG32(MDM_RST_BASE + 0xf4u) = rst_bit;
+            cm7_dsb();
+            S2_REG32(lane_base(lane) + 0xa0u) = 0u;
+            g_submitted[lane] = 0u;
+            g_seq[lane] = 0u;
+        }
     }
 
     S2_REG32(RXDFE_GLOB_BASE + 0x20u) = 0xd1d1d0d0u;
@@ -371,7 +382,17 @@ void s2_amt_lite_rxdfe_stop(void)
     S2_REG32(DUMP_DMA_BASE + 0x38u) = 1u;
     for (unsigned lane = 0u; lane < RXDFE_NUM_LANES; lane++) {
         S2_REG32(lane_base(lane) + 0xa0u) = 0u;
+        g_submitted[lane] = 0u;
+        g_seq[lane] = 0u;
     }
+    cm7_dsb();
+    /* Pulse hardware reset on all 4 RXDFE lanes + dump DMA so 4-ant -> 2-ant transitions leave zero stale lanes */
+    S2_REG32(MDM_RST_BASE + 0xf0u) = 0x1eu;
+    S2_REG32(MDM_RST_BASE + 0x120u) = 3u;
+    cm7_dsb();
+    cm7_isb();
+    S2_REG32(MDM_RST_BASE + 0xf4u) = 0x1eu;
+    S2_REG32(MDM_RST_BASE + 0x124u) = 3u;
     cm7_dsb();
     cm7_isb();
 }

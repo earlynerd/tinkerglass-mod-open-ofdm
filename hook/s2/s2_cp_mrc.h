@@ -458,7 +458,9 @@ static S2_DEMOD_NOINLINE void s2_cp_mrc_engine_build_weights(struct s2_cp_mrc_en
                 for (int ci = 0; ci < 4; ci++) e->amp[a][k_cp_n[ci]] *= 1.33333333f;
             }
             e->amp[a][112] = e->amp[a][111];
+            if (poll_cb) poll_cb(poll_ctx);
             s2_cp_mrc_unwrap_viterbi_ant(e->amp[a], e->ur[a], e->ui[a], pref_re[a], pref_im[a]);
+            if (poll_cb) poll_cb(poll_ctx);
             s2_ofdm_channel_gain_interp_range(e->amp[a], e->ur[a], e->ui[a],
                                               e->g_re[a], e->g_im[a], e->a2[a], 0, 112);
         }
@@ -554,7 +556,7 @@ static S2_DEMOD_NOINLINE void s2_cp_mrc_engine_build_weights(struct s2_cp_mrc_en
     uint32_t cnt_mag = 0u;
 
     for (int j = 0; j < S2_DEMOD_NB; j++) {
-        if ((j == 444) && poll_cb) poll_cb(poll_ctx);
+        if (((j & 255) == 0) && j > 0 && poll_cb) poll_cb(poll_ctx);
         int k = j - 444;
         int half = (j < 444) ? 0 : 1;
         int is_dl = (k >= -11 && k <= -9);
@@ -609,6 +611,7 @@ static S2_DEMOD_NOINLINE void s2_cp_mrc_engine_build_weights(struct s2_cp_mrc_en
     float sc = 28672.0f / ref_mag;
 
     for (uint32_t a = 0u; a < ants; a++) {
+        if (poll_cb) poll_cb(poll_ctx);
         uint32_t *pa = (uint32_t *)(void *)(w_out_base + a * 2048u);
         for (int j = 0; j < S2_DEMOD_NB; j++) {
             int f = s2_demod_fft_bin(j, sh);

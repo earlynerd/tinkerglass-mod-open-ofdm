@@ -723,6 +723,7 @@ static void cp_mrc_poll_ingest(void *ctx)
     }
     if (flags & S2_CP_MRC_REQ_SHIFT_REF) {
         s2_cp_mrc_engine_shift_ref(&g_mrc_eng, g_mrc_ctrl.req_shift_samps);
+        g_mrc_abort_build = 1u;
     }
     if (flags & S2_CP_MRC_REQ_INGEST) {
         uint32_t t0 = cm7_cycles();

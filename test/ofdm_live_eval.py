@@ -239,6 +239,13 @@ def parse_live_output(out: str) -> dict[str, object]:
             "snow_tile_pct": float(m_mid.group(7)),
         }
 
+    m_csi = re.search(r"\[live-eval\] csi-snap: (.+)", out)
+    if m_csi:
+        m["csi_line"] = m_csi.group(1).strip()
+    m_ovr = re.search(r"\[live-eval\] ovr-diag: (.+)", out)
+    if m_ovr:
+        m["ovr_line"] = m_ovr.group(1).strip()
+
     secs = []
     for ms in re.finditer(
         r"\[video-qa-sec\] t=(\d+)\.\.(\d+)s clean=(\d+)/(\d+) snow=(\d+) "
@@ -379,6 +386,11 @@ def main() -> int:
     ap.add_argument("--sec", type=float, default=8.0, help="Live capture duration in seconds (default: 8.0).")
     ap.add_argument("--video0", action="store_true", help="Also render live decoded NV12 video on goggles OLED.")
     ap.add_argument("--l1c-lite", action="store_true", help="Test WIP standalone l1c_ofdm.bin instead of stock L1C.")
+    ap.add_argument("--ap", default=None, help="Optional device path to ap_ofdm.bin.")
+    ap.add_argument("--cp", default=None, help="Optional device path to cp_ofdm.bin.")
+    ap.add_argument("--l1c", default=None, help="Optional device path to l1c_ofdm.bin (implies --l1c-lite).")
+    ap.add_argument("--boot", default=None, help="Optional device path to dsp_boot.bin.")
+    ap.add_argument("--rpc", default=None, help="Optional device path to dsp_rpc.bin.")
     ap.add_argument("--dump-s2sym", default=None, help="Optional device path to save live .s2sym for offline replay.")
     ap.add_argument("--frames-dir", type=Path, default=DEFAULT_FRAMES_DIR, help="Local dir for best/mid/worst PNGs.")
     ap.add_argument("--no-save-frames", action="store_true", help="Skip pulling best/mid/worst frames.")
@@ -416,6 +428,16 @@ def main() -> int:
         parts.append("--video0")
     if args.l1c_lite:
         parts.append("--l1c-lite")
+    if args.ap:
+        parts.append(f"--ap {args.ap}")
+    if args.cp:
+        parts.append(f"--cp {args.cp}")
+    if args.l1c:
+        parts.append(f"--l1c {args.l1c}")
+    if args.boot:
+        parts.append(f"--boot {args.boot}")
+    if args.rpc:
+        parts.append(f"--rpc {args.rpc}")
     if args.iqmc is not None:
         parts.append(f"--iqmc {args.iqmc}")
     if args.lo_offset_khz is not None:
@@ -529,6 +551,10 @@ def main() -> int:
                 f"nco={tm['nco_hz']:+d}Hz cfo={tm['cfo_hz']:+d}Hz coh={tm['coh']}/1024 "
                 f"slip={tm['slip']:+d}(cnt={tm['slip_cnt']} rev={tm['slip_rev']}) agc={tm['agc']}"
             )
+    if "csi_line" in m:
+        print(f"[CSI]     {m['csi_line']}")
+    if "ovr_line" in m:
+        print(f"[DIAG]    {m['ovr_line']}")
     if "clean_frames" in m:
         print(
             f"[STRETCH] longest_clean={m['longest_run_s']:.2f}s ({m['longest_run_frames']} frames @ "

@@ -13,6 +13,7 @@
 
 static inline uint32_t s2_catchup_skip(uint32_t lag, uint32_t bank)
 {
+    if (lag >= 32768u) return 0u; /* wrapped / rd ahead of wr: never skip into the future */
     const uint32_t keep = S2_CATCHUP_BANKS * bank;
     return lag >= keep + bank ? ((lag - keep) / bank) * bank : 0u;
 }
