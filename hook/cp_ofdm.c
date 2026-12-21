@@ -834,6 +834,7 @@ static void cp_mrc_service(void)
             g_mrc_ctrl.w_mean_last    = g_mrc_eng.w_mean_last;
             g_mrc_ctrl.w_agree_coh    = g_mrc_eng.agree_coh;
             g_mrc_ctrl.w_used_mask    = g_mrc_eng.used_mask;
+            g_mrc_ctrl.w_known_mode   = (uint32_t)g_mrc_eng.known_mode;
             for (uint32_t a = 0u; a < S2_CP_MRC_MAX_ANTS; a++) {
                 g_mrc_ctrl.w_share[a] = g_mrc_eng.share[a];
             }

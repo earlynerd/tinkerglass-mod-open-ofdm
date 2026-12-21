@@ -11,8 +11,8 @@
 #endif
 
 #define FLY_MAX        30
-#define BAD_SYM        0.05f   /* -13.0 dB EVM (was 0.016 = -18 dB, which dropped watchable weak frames!) */
-#define BAD_SEQ        0.085f  /* -10.7 dB EVM when SEQ_SYNC/SEQ_FILL header sequences are locked */
+#define BAD_SYM        0.065f  /* -11.9 dB EVM (watchable weak frames without sequence lock) */
+#define BAD_SEQ        0.115f  /* -9.4 dB EVM when SEQ_SYNC/SEQ_FILL header sequences are locked */
 #define SEQ_KEEP       80000   /* keep sequence mode active for ~3 s after last confirmed SEQ_SYNC header */
 #define S2_GAP_MOST    4096u
 #define S2_LOCK_WINDOW 256u
@@ -733,7 +733,9 @@ void ofdm_frontend_push_s2_pkt(ofdm_frontend_t *fe, uint32_t sym_idx, uint8_t ph
 
         if (fe->n_cells >= ofdm_mode_stream(m) || s == fe->frame_start + (uint64_t)m->frame + OFDM_TAIL_END + 1u) {
             fe->in_frame = 0;
-            if ((fe->frame_sched && 2 * fe->frame_bad > fe->frame_syms) || 2 * fe->frame_noise > fe->frame_syms) {
+            const int drop_bad   = (fe->frame_sched && 2 * fe->frame_bad > fe->frame_syms);
+            const int drop_noise = (fe->seq_left == 0 || fe->frame_sched) && (2 * fe->frame_noise > fe->frame_syms);
+            if (drop_bad || drop_noise) {
                 fe->dropped++;
             } else {
                 __atomic_store_n(&fe->frames, fe->frames + 1u, __ATOMIC_RELAXED);

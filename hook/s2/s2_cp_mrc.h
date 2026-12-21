@@ -123,7 +123,7 @@ struct s2_cp_mrc_ctrl {
     float    w_agree_coh;
     float    w_share[4];
     uint32_t w_used_mask;
-    uint32_t w_pad;
+    uint32_t w_known_mode;              /* 1 when 0x2b1u known comb signs active (joint 24-pilot sign vote) */
 };
 
 static inline volatile struct s2_cp_mrc_ctrl *s2_cp_mrc_ctrl_ap(void)
@@ -183,7 +183,7 @@ struct s2_cp_mrc_engine {
     uint8_t  fit_ready;
     uint8_t  known_mode;
     uint8_t  known_strange;
-    uint8_t  pad_k;
+    uint8_t  known_locked;
     float    dc_bin;
     float    lin_re[S2_CP_MRC_MAX_ANTS][S2_DEMOD_AVG][28]; /* derotated linear comb pilots */
     float    lin_im[S2_CP_MRC_MAX_ANTS][S2_DEMOD_AVG][28];
@@ -276,6 +276,7 @@ static inline void s2_cp_mrc_engine_reset(struct s2_cp_mrc_engine *e,
     e->weights_valid = 0u;
     e->known_mode    = 0u;
     e->known_strange = 0u;
+    e->known_locked  = 0u;
     e->dc_bin        = 999.0f;
     e->last_w_sc     = 0.0f;
     e->w_mean_last   = 0.0f;
@@ -731,8 +732,30 @@ static S2_DEMOD_NOINLINE void s2_cp_mrc_engine_build_weights(struct s2_cp_mrc_en
         }
     }
 
-    if (!rebake_only || !e->weights_valid) {
+    int do_ch_est = (!rebake_only || !e->weights_valid) ? 1 : 0;
+    uint32_t n_slots = 0u, s0 = 0u, good_ph_mask = 0u;
+    if (do_ch_est) {
         if (!e->fit_ready) s2_cp_mrc_init_fit(e);
+        /* Always average full 32-symbol (1.25 ms) sliding window = 8 comb hits/pilot + 16 continual
+         * pilots (+6 dB channel-est & anchor SNR vs 8-sym window!), while keeping fast refresh
+         * cadence (every 16 or 32 syms). Exclude faded/bad slots; if any comb phase has 0 good
+         * symbols while weights are already valid, hold existing channel estimate instead of
+         * mixing stale un-ingested ring slots from 32+ symbols ago (or pre-LNA-switch)! */
+        n_slots = (e->sym_in < S2_DEMOD_AVG) ? e->sym_in : S2_DEMOD_AVG;
+        if (e->sym_in > e->min_sym) {
+            uint32_t post_flush = e->sym_in - e->min_sym;
+            if (post_flush >= 4u && post_flush < n_slots) n_slots = post_flush;
+        }
+        s0 = (e->sym_in >= n_slots) ? (e->sym_in - n_slots) : 0u;
+        for (uint32_t i = 0u; i < n_slots; i++) {
+            const uint32_t s = (s0 + i) & (S2_DEMOD_AVG - 1u);
+            if (e->win_good[s]) good_ph_mask |= (1u << (e->win_ph[s] & 3u));
+        }
+        if (e->weights_valid && good_ph_mask != 0x0fu) {
+            do_ch_est = 0;
+        }
+    }
+    if (do_ch_est) {
         /* 1. Re-sum comb window (linear coherent with known 0x2b1u LFSR signs first!) */
         for (int n = 0; n < 112; n++) {
             for (uint32_t a = 0u; a < ants; a++) {
@@ -740,20 +763,6 @@ static S2_DEMOD_NOINLINE void s2_cp_mrc_engine_build_weights(struct s2_cp_mrc_en
                 e->h2_im[a][n] = 0.0f;
             }
             e->h2_cnt[n] = 0u;
-        }
-        /* Always average full 32-symbol (1.25 ms) sliding window = 8 comb hits/pilot + 16 continual
-         * pilots (+6 dB channel-est & anchor SNR vs 8-sym window!), while keeping fast refresh
-         * cadence (every 16 or 32 syms). Exclude faded/bad slots whenever all 4 phases have >=1 good. */
-        uint32_t n_slots = (e->sym_in < S2_DEMOD_AVG) ? e->sym_in : S2_DEMOD_AVG;
-        if (e->sym_in > e->min_sym) {
-            uint32_t post_flush = e->sym_in - e->min_sym;
-            if (post_flush >= 4u && post_flush < n_slots) n_slots = post_flush;
-        }
-        uint32_t s0 = (e->sym_in >= n_slots) ? (e->sym_in - n_slots) : 0u;
-        uint32_t good_ph_mask = 0u;
-        for (uint32_t i = 0u; i < n_slots; i++) {
-            const uint32_t s = (s0 + i) & (S2_DEMOD_AVG - 1u);
-            if (e->win_good[s]) good_ph_mask |= (1u << (e->win_ph[s] & 3u));
         }
         const int use_good_only = (good_ph_mask == 0x0fu) ? 1 : 0;
         float pil_r[S2_CP_MRC_MAX_ANTS][24], pil_i[S2_CP_MRC_MAX_ANTS][24];
@@ -828,10 +837,19 @@ static S2_DEMOD_NOINLINE void s2_cp_mrc_engine_build_weights(struct s2_cp_mrc_en
         }
         float lin_m     = s2_sqrtf(lin_sr * lin_sr + lin_si * lin_si);
         float agree_lin = lin_m / lin_pw;
-        int   use_known = (agree_lin >= 0.30f) ? 1 : 0;
-        if (use_known) {
+        if (agree_lin >= 0.42f) {
+            e->known_locked  = 1u;
+            e->known_strange = 0u;
+        }
+        /* Once 0x2b1u signs are confirmed on a real HDZero VTX, stay in coherent linear mode across
+         * deep edge-of-range multipath dips (never drop into -4 dB squaring+Viterbi on noisy fades!). */
+        int use_known = (agree_lin >= 0.25f || (e->known_locked && e->known_strange < 8u)) ? 1 : 0;
+        if (agree_lin >= 0.25f) {
             e->known_mode    = 1u;
             e->known_strange = 0u;
+        } else if (use_known) {
+            if (e->known_strange < 255u) e->known_strange++;
+            e->known_mode = 1u;
         } else {
             if (e->known_strange < 255u) e->known_strange++;
             e->known_mode = 0u;
@@ -1030,8 +1048,8 @@ static S2_DEMOD_NOINLINE void s2_cp_mrc_engine_build_weights(struct s2_cp_mrc_en
         cnt_q_all++;
     }
     const float mean_q = (cnt_q_all > 0u) ? (sum_q_all / (float)cnt_q_all) : 1.0f;
-    const float reg_lo = 0.001f  * mean_q;
-    const float reg_hi = 0.0225f * mean_q;
+    const float reg_lo = 0.001f * mean_q;
+    const float reg_hi = 0.060f * mean_q;
     float reg = 0.89f * nmax; /* 0.5 * (4/3)^2 * nmax: matches fpvdangy v4 0.5 * noise_pw */
     if (reg < reg_lo) reg = reg_lo;
     if (reg > reg_hi) reg = reg_hi;

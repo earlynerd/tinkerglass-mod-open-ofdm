@@ -58,20 +58,21 @@
 #define S2_FE_MIN_RMS_16B   15u
 
 /* CP coherence thresholds in Q10 (multi-antenna coherent CP sum scales noise std by 1/sqrt(n_ants)):
- * defaults match 4-ant lock/acq; helper functions raise thresholds automatically for 1- or 2-ant. */
-#define S2_CP_COH_LOCK_Q10  260u
-#define S2_CP_COH_ACQ_Q10   380u
+ * defaults match 4-ant 16-sym tone-cancelled acquire (~32 Q10 noise std -> 280 Q10 is >8 sigma!)
+ * and 4-sym tracking (240 Q10); helper functions raise thresholds automatically for 1- or 2-ant. */
+#define S2_CP_COH_LOCK_Q10  240u
+#define S2_CP_COH_ACQ_Q10   280u
 
 static inline uint32_t s2_cp_coh_lock_thr(uint32_t n_ants)
 {
     if (n_ants >= 3u) return S2_CP_COH_LOCK_Q10;
-    return (n_ants == 2u) ? 300u : 360u;
+    return (n_ants == 2u) ? 280u : 340u;
 }
 
 static inline uint32_t s2_cp_coh_acq_thr(uint32_t n_ants)
 {
     if (n_ants >= 3u) return S2_CP_COH_ACQ_Q10;
-    return (n_ants == 2u) ? 440u : 520u;
+    return (n_ants == 2u) ? 360u : 440u;
 }
 
 struct s2_agc_ch {
@@ -1056,7 +1057,7 @@ static inline int s2_auto_cp_acquire(struct s2_auto_fe *fe, uint32_t ring_base,
     fe->cp_coh_q10 = coh_q10;
 
     uint32_t min_rms = fe->fmt_4x8b ? S2_FE_MIN_RMS_8B : S2_FE_MIN_RMS_16B;
-    uint32_t acq_thr = s2_cp_coh_acq_thr(n_cp_ants);
+    uint32_t acq_thr = s2_cp_coh_acq_thr(n_cp_ants) + ((n_acq_syms < 16u) ? 80u : 0u);
     if (coh_q10 >= acq_thr && coh_q10 <= 1022u && active_rms >= min_rms) {
         uint32_t locked = (base_samp + best_off) & ring_mask;
         /* Sample fresh live RXDFE write pointer right AFTER acquire loop and advance `locked`
