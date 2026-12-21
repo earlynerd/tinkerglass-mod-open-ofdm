@@ -409,6 +409,78 @@ static void rx_adc_enable_lane(uint32_t lane, int enable)
     cm7_dsb();
 }
 
+/* Frequency-dependent Band 4 (5.47-5.97 GHz) RFIC VCO/LO, RX FE tank, and 5.8 GHz LNA resonator
+ * tuning tables (stock L1C ev 0x65 @ 0x710123d0, ev 0x67 @ 0x71012a10, ev 0x66 @ 0x71012bfc, and
+ * index lookup 0x7100f73c over 0x200010e6[1][22..47]). Previously hardcoded to R8 (5917 MHz). */
+struct band4_rf_cal {
+    uint16_t nf;       /* Band 4 channel threshold (0x08ec = 5470.5 MHz .. 0x0ac9 = 5947.5 MHz) */
+    uint8_t  b1_40;    /* Bank 1 reg 0x40: VCO / LO band select (stock 0x200013c2) */
+    uint8_t  rxfe_t0;  /* Banks 7/4 reg 0x41 = 0x03 | (t0 << 3) (stock bllk+0x46ea4) */
+    uint8_t  rxfe_t12; /* hi nibble = t2 (Banks 5/6 reg 0x47), lo nibble = t1 (Banks 5/6 reg 0x41) */
+    uint8_t  lna_5g;   /* Banks 9/2 reg 0x45 = 0x60|v / 0x20|v (stock 0x200014e2) */
+};
+
+static const struct band4_rf_cal k_band4_rf[26] = {
+    { 0x08e4u, 0x0eu, 8u, 0x73u, 0x10u }, /* idx 22: ~5462.5 MHz */
+    { 0x08ecu, 0x0eu, 8u, 0x62u, 0x10u }, /* idx 23: ~5470.5 MHz */
+    { 0x08ecu, 0x0du, 7u, 0x62u, 0x0fu }, /* idx 24 */
+    { 0x08ecu, 0x0du, 7u, 0x61u, 0x0fu }, /* idx 25 */
+    { 0x08ecu, 0x0du, 6u, 0x51u, 0x0eu }, /* idx 26 */
+    { 0x08ecu, 0x0cu, 6u, 0x50u, 0x0eu }, /* idx 27: 5471..5487 MHz (L4) */
+    { 0x08fdu, 0x0cu, 5u, 0x40u, 0x0du }, /* idx 28: ~5487.5 MHz (L5) */
+    { 0x0915u, 0x0bu, 5u, 0x40u, 0x0du }, /* idx 29: ~5511.5 MHz */
+    { 0x092du, 0x0bu, 4u, 0x40u, 0x0cu }, /* idx 30: ~5535.5 MHz (L6) */
+    { 0x0946u, 0x0au, 4u, 0x30u, 0x0cu }, /* idx 31: ~5560.5 MHz */
+    { 0x095eu, 0x0au, 3u, 0x30u, 0x0bu }, /* idx 32: ~5584.5 MHz (L7) */
+    { 0x0976u, 0x0au, 3u, 0x30u, 0x0bu }, /* idx 33: ~5608.5 MHz (L8) */
+    { 0x098eu, 0x09u, 2u, 0x20u, 0x0au }, /* idx 34: ~5632.5 MHz */
+    { 0x09a6u, 0x09u, 2u, 0x20u, 0x09u }, /* idx 35: ~5656.5 MHz (R1) */
+    { 0x09beu, 0x08u, 1u, 0x10u, 0x09u }, /* idx 36: ~5680.5 MHz (R2) */
+    { 0x09d7u, 0x08u, 1u, 0x10u, 0x08u }, /* idx 37: ~5705.5 MHz */
+    { 0x09efu, 0x08u, 0u, 0x10u, 0x08u }, /* idx 38: ~5729.5 MHz (R3) */
+    { 0x0a07u, 0x07u, 0u, 0x00u, 0x07u }, /* idx 39: ~5753.5 MHz (R4) */
+    { 0x0a18u, 0x07u, 0u, 0x00u, 0x07u }, /* idx 40: ~5770.5 MHz */
+    { 0x0a3au, 0x06u, 0u, 0x00u, 0x06u }, /* idx 41: ~5804.5 MHz (R5) */
+    { 0x0a50u, 0x06u, 0u, 0x00u, 0x06u }, /* idx 42: ~5826.5 MHz (R6) */
+    { 0x0a68u, 0x06u, 0u, 0x00u, 0x05u }, /* idx 43: ~5850.5 MHz */
+    { 0x0a80u, 0x05u, 0u, 0x00u, 0x05u }, /* idx 44: ~5874.5 MHz (R7) */
+    { 0x0a98u, 0x05u, 0u, 0x00u, 0x04u }, /* idx 45: ~5898.5 MHz (R8; fixes stock 0x1650 typo -> 0x0a98) */
+    { 0x0ab1u, 0x04u, 0u, 0x00u, 0x04u }, /* idx 46: ~5923.5 MHz */
+    { 0x0ac9u, 0x04u, 0u, 0x00u, 0x03u }, /* idx 47: ~5947.5..5970 MHz */
+};
+
+static const struct band4_rf_cal *band4_rf_lookup(uint32_t nf)
+{
+    const size_t n = sizeof(k_band4_rf) / sizeof(k_band4_rf[0]);
+    size_t i = 0u;
+    while (i < n && (uint32_t)k_band4_rf[i].nf < nf) {
+        i++;
+    }
+    if (i > 0u) i--;
+    return &k_band4_rf[i];
+}
+
+/* Exact stock Band 4 VCO coarse-cap register Bank 1 reg 0x46 (0x7101241a..0x7101250a). */
+static uint8_t band4_b1_46(uint32_t nf)
+{
+    uint8_t v = 0x00u;
+    if      (nf < 0x07c0u) v = 0x13u;
+    else if (nf < 0x07f2u) v = 0x12u;
+    else if (nf < 0x0856u) v = 0x11u;
+    else if (nf < 0x0888u) v = 0x10u;
+    else if (nf < 0x08bau) v = 0x0fu;
+    else if (nf < 0x08ecu) v = 0x0eu;
+    else if (nf < 0x091eu) v = 0x0bu;
+    else if (nf < 0x0950u) v = 0x0au;
+    else if (nf < 0x0982u) v = 0x09u;
+    else if (nf < 0x09b4u) v = 0x08u;
+    else if (nf < 0x09e6u) v = 0x06u;
+    else if (nf < 0x0a4au) v = 0x05u;
+    else if (nf < 0x0a7cu) v = 0x04u;
+    else if (nf < 0x0ab3u) v = 0x02u;
+    return (uint8_t)(0x80u | v);
+}
+
 /* Bring up one Band 4 (5.8 GHz) RFIC port strictly in RX-only mode:
  *   port 0 (0x52008800) = ANT0 (bit 0) + ANT1 (bit 1)
  *   port 1 (0x52009000) = ANT2 (bit 0) + ANT3 (bit 1)
@@ -423,10 +495,22 @@ static enum s2_amt_lite_status rfic_start_port(uint32_t port, uint32_t pair_mask
         g_rfic_awake[port] = 1;
     }
 
-    /* 1. Band 4 PLL, VCO & LO distribution enable (stock L1C 0x7301a918: bank 1 0x47=0x1f, 0x54=0x1f;
-     *    live 0x5200e804..0x5200e83c). Without 0x47/0x54=0x1f, rfic_cold_init leaves 0x54=0x00! */
-    static const uint16_t pll_pre[] = {
-        0x7c01u, 0x471fu, 0x541fu, 0x4682u, 0x583cu, 0x4005u, 0x4800u, 0x5627u, 0x5cbbu, 0x4952u,
+    const uint32_t nf = tune->nf;
+    const struct band4_rf_cal *rf = band4_rf_lookup(nf);
+    const uint8_t b1_46   = band4_b1_46(nf);
+    const uint8_t b1_40   = rf->b1_40;
+    const uint8_t b74_41  = (uint8_t)(0x03u | ((uint32_t)rf->rxfe_t0 << 3));
+    const uint8_t b56_41  = (uint8_t)(0x04u | (((uint32_t)rf->rxfe_t12 & 0x0fu) << 3));
+    const uint8_t b56_47  = (uint8_t)(0x04u | (((uint32_t)rf->rxfe_t12 >> 4) << 4));
+    const uint8_t b9_45   = (uint8_t)(0x60u | (rf->lna_5g & 0x1fu));
+    const uint8_t b2_45   = (uint8_t)(0x20u | (rf->lna_5g & 0x1fu));
+
+    /* 1. Band 4 PLL, VCO & LO distribution enable (stock L1C 0x7301a918 + ev 0x65 0x710123d0:
+     *    bank 1 0x47=0x1f, 0x54=0x1f, frequency-indexed 0x46 (VCO cap) & 0x40 (LO band)).
+     *    Without 0x47/0x54=0x1f, rfic_cold_init leaves 0x54=0x00! */
+    const uint16_t pll_pre[] = {
+        0x7c01u, 0x471fu, 0x541fu, (uint16_t)(0x4600u | b1_46), 0x583cu,
+        (uint16_t)(0x4000u | b1_40), 0x4800u, 0x5627u, 0x5cbbu, 0x4952u,
         0x7c00u, 0x0000u,
     };
     for (size_t i = 0u; i < sizeof(pll_pre) / sizeof(pll_pre[0]); i++) {
@@ -456,13 +540,13 @@ static enum s2_amt_lite_status rfic_start_port(uint32_t port, uint32_t pair_mask
                         ((uint32_t)r06 << 8) | (uint32_t)r05;
     }
 
-    /* 2. Enable RFIC RX LNA/mixer/TIA banks 4..7 (stock L1C 0x7301a63e + table 0x46cc4:
-     *    Band 4 RX banks 5 & 6 use 0x41=0x04, 0x47=0x04 at 5.8-5.9 GHz) */
-    static const uint16_t rx_fe[] = {
-        0x7c07u, 0x4103u, 0x4764u,
-        0x7c04u, 0x4103u, 0x4764u,
-        0x7c05u, 0x4104u, 0x4704u,
-        0x7c06u, 0x4104u, 0x4704u,
+    /* 2. Enable RFIC RX LNA/mixer/TIA banks 4..7 (stock L1C ev 0x67 0x71012a10 + 0x7301a63e:
+     *    frequency-indexed Band 4 RX tank caps on banks 5 & 6 regs 0x41 & 0x47) */
+    const uint16_t rx_fe[] = {
+        0x7c07u, (uint16_t)(0x4100u | b74_41), 0x4764u,
+        0x7c04u, (uint16_t)(0x4100u | b74_41), 0x4764u,
+        0x7c05u, (uint16_t)(0x4100u | b56_41), (uint16_t)(0x4700u | b56_47),
+        0x7c06u, (uint16_t)(0x4100u | b56_41), (uint16_t)(0x4700u | b56_47),
         0x7c00u,
     };
     for (size_t i = 0u; i < sizeof(rx_fe) / sizeof(rx_fe[0]); i++) {
@@ -514,10 +598,11 @@ static enum s2_amt_lite_status rfic_start_port(uint32_t port, uint32_t pair_mask
         }
     }
 
-    /* 5. Enable Band 4 5.8 GHz RX LNA resonator banks 9 & 2 (live RX-only 0x5200e948..0x5200e974) */
-    static const uint16_t rx_lna_5g[] = {
-        0x7c09u, 0x4565u, 0x4101u,
-        0x7c02u, 0x4525u, 0x4101u,
+    /* 5. Enable Band 4 5.8 GHz RX LNA resonator banks 9 & 2 (stock ev 0x66 0x71012bfc;
+     *    TX banks 3 & 8 kept strictly at 0x00) */
+    const uint16_t rx_lna_5g[] = {
+        0x7c09u, (uint16_t)(0x4500u | b9_45), 0x4101u,
+        0x7c02u, (uint16_t)(0x4500u | b2_45), 0x4101u,
         0x7c03u, 0x4500u, 0x4100u,
         0x7c08u, 0x4500u, 0x4100u,
         0x7c00u,
