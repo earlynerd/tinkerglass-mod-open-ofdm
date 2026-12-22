@@ -3315,10 +3315,12 @@ static void handle_usb_cmd(const struct s2_usb_cmd *c)
                         s2_auto_fe_tick(&fe, rx_ring_base, ring_mask, tick_base, &dummy_rd, wr_s_fe,
                                         overruns, proc_us, sent_chunks + 1u);
                         int acq_ok = 0;
+                        int did_acq = 0;
                         if (relock_cd == 0u && (ring_lapped || jump_reanchor || fe.acq_cd == 0u)) {
                             fe.state = 1u;
-                            acq_ok = s2_auto_cp_acquire(&fe, rx_ring_base, ring_mask, fe_base, &rd_samp, wr_s_fe);
-                            fe.acq_cd = 32u; /* retry 16-sym CP acquire every 40 ms while searching */
+                            acq_ok   = s2_auto_cp_acquire(&fe, rx_ring_base, ring_mask, fe_base, &rd_samp, wr_s_fe);
+                            fe.acq_cd = 64u; /* retry 2-stage 16-sym CP acquire every 80 ms while searching (~450 us, 0 overruns!) */
+                            did_acq  = 1;
                             s2_auto_fe_publish_telem(&fe, overruns, proc_us, sent_chunks + 1u);
                         }
                         /* Relock demod whenever 16-sym CP acquire locks (even if rd_samp == old_rd, so stuck sh/NCO recovers!) */
@@ -3360,13 +3362,15 @@ static void handle_usb_cmd(const struct s2_usb_cmd *c)
                             cp_anchor_cd   = 0u;
                             ring_lapped    = 0;
                         } else {
-                            if (ring_lapped) {
-                                /* Never leave ring_lapped=1 or rd_samp stale when acquire did not lock! */
+                            if (ring_lapped || did_acq) {
+                                /* Refresh last_bank_cyc after an acquire scan so the next bank never trips the
+                                 * 2.04 ms lap timer, and only resync rd_samp on an actual lap or near-lap
+                                 * (>57,344 samps) so valid buffered samples are never discarded! */
                                 uint32_t wp = s2_rxdfe_write_ptr();
                                 if (wp >= rx_ring_base && wp < rx_ring_base + rx_ring_len) {
                                     uint32_t ws  = ((wp - rx_ring_base) >> 3) & ring_mask;
                                     uint32_t lag = (ws - rd_samp) & ring_mask;
-                                    if (lag >= (ring_mask >> 1) || lag > 4u * stride) {
+                                    if (ring_lapped || lag > ring_samps - 8192u) {
                                         rd_samp = ((ws - 2u * stride) & ring_mask) & ~3u;
                                         g_dsp_nco_phase = 0u;
                                     }

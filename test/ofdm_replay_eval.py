@@ -376,6 +376,131 @@ def run_scenario(
     return (len(reasons) == 0), metrics, "; ".join(reasons)
 
 
+@dataclasses.dataclass
+class NoSignalScenario:
+    name: str
+    sec: float
+    freq_mhz: int = 5806  # R5 (wide 27 MS/s)
+    ants: int = 4
+    skip_ahead: bool = True
+    catchup: bool = True
+    max_ap_ovr: int = 0
+    max_rdrop: int = 0
+    min_rt_pct: float = 97.0
+    max_proc_us: float = 1450.0
+    max_restarts: int = 0
+
+
+DEFAULT_NOSIG_SUITE = [
+    NoSignalScenario(
+        name="nosig_4ant_soak",
+        sec=20.0,
+        freq_mhz=5806,
+        ants=4,
+        skip_ahead=True,
+        catchup=True,
+    ),
+    NoSignalScenario(
+        name="nosig_4ant_noskip",
+        sec=6.0,
+        freq_mhz=5806,
+        ants=4,
+        skip_ahead=False,
+        catchup=False,
+    ),
+]
+
+
+def run_no_signal_scenario(
+    serial: str | None,
+    view_bin: str,
+    sc: NoSignalScenario,
+    l1c_lite: bool,
+    boot_path: str | None = None,
+    rpc_path: str | None = None,
+    ap_path: str | None = None,
+    cp_path: str | None = None,
+    l1c_path: str | None = None,
+) -> tuple[bool, dict[str, object], str]:
+    lite_arg = "--l1c-lite" if (l1c_lite or l1c_path) else ""
+    ant_arg = "--ant4" if sc.ants == 4 else ("--ant1" if sc.ants == 1 else "--ant2")
+    ap_arg = f"--ap {ap_path}" if ap_path else ""
+    cp_arg = f"--cp {cp_path}" if cp_path else ""
+    l1c_arg = f"--l1c {l1c_path}" if l1c_path else ""
+    boot_arg = f"--boot {boot_path}" if boot_path else ""
+    rpc_arg = f"--rpc {rpc_path}" if rpc_path else ""
+    cmd = (
+        f"{view_bin} live-eval -f {sc.freq_mhz} {ant_arg} --sec {sc.sec:.1f} "
+        f"--skip-ahead {1 if sc.skip_ahead else 0} --catchup {1 if sc.catchup else 0} "
+        f"{lite_arg} {ap_arg} {cp_arg} {l1c_arg} {boot_arg} {rpc_arg}"
+    )
+    res = adb_run(serial, ["shell", cmd], check=False)
+    out = (res.stdout or "") + "\n" + (res.stderr or "")
+
+    m_done = re.search(
+        r"\[live-eval\] DONE: freq=(\d+)MHz band=(\S+) ants=(\d+) dur=([0-9.]+)s "
+        r"syms=(\d+) chunks=(\d+) rdrop=(\d+) ap_ovr=(\d+) ap_avg=(\d+) us "
+        r"\[dsp=(\d+) ap=(\d+)\] max=(\d+) us",
+        out,
+    )
+    m_telem = re.search(
+        r"\[live-eval\] telem:.*cp=(\d+)us\((\d+)\).*coh=(\d+)/1024.*ovr=(\d+)",
+        out,
+    )
+    m_ovr = re.search(
+        r"\[live-eval\] ovr-diag:.*skips=(\d+) restarts=(\d+)",
+        out,
+    )
+
+    metrics: dict[str, object] = {}
+    reasons: list[str] = []
+    if res.returncode != 0 or not m_done:
+        reasons.append(f"command/parse failure (rc={res.returncode})")
+        return False, metrics, "; ".join(reasons) + "\n" + out.strip()
+
+    dur_s = float(m_done.group(4))
+    chunks = int(m_done.group(6))
+    rdrop = int(m_done.group(7))
+    ap_ovr = int(m_done.group(8))
+    ap_avg_us = int(m_done.group(9))
+    dsp_avg_us = int(m_done.group(10))
+    max_proc_us = int(m_done.group(12))
+    expected_chunks = dur_s * (27.0e6 / (32.0 * 1056.0))
+    rt_pct = 100.0 * chunks / max(expected_chunks, 1.0)
+    cp_us = int(m_telem.group(1)) if m_telem else 0
+    cp_cnt = int(m_telem.group(2)) if m_telem else 0
+    skips = int(m_ovr.group(1)) if m_ovr else 0
+    restarts = int(m_ovr.group(2)) if m_ovr else 0
+
+    metrics = {
+        "dur_s": dur_s,
+        "chunks": chunks,
+        "rt_pct": rt_pct,
+        "rdrop": rdrop,
+        "ap_ovr": ap_ovr,
+        "ap_avg_us": ap_avg_us,
+        "dsp_avg_us": dsp_avg_us,
+        "max_proc_us": max_proc_us,
+        "cp_us": cp_us,
+        "cp_cnt": cp_cnt,
+        "skips": skips,
+        "restarts": restarts,
+    }
+
+    if ap_ovr > sc.max_ap_ovr:
+        reasons.append(f"ap_ovr={ap_ovr} > {sc.max_ap_ovr}")
+    if rdrop > sc.max_rdrop:
+        reasons.append(f"rdrop={rdrop} > {sc.max_rdrop}")
+    if rt_pct < sc.min_rt_pct:
+        reasons.append(f"RT {rt_pct:.1f}% < {sc.min_rt_pct:.1f}%")
+    if max_proc_us > sc.max_proc_us:
+        reasons.append(f"max_proc {max_proc_us} us > {sc.max_proc_us:.0f} us")
+    if restarts > sc.max_restarts:
+        reasons.append(f"false_restarts={restarts} > {sc.max_restarts}")
+
+    return (len(reasons) == 0), metrics, "; ".join(reasons)
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="Zero-VTX Sparrow2 silicon replay + pixel-QA regression gate.")
     ap.add_argument("--serial", default=None, help="Optional ADB device serial.")
@@ -396,79 +521,126 @@ def main() -> int:
     ap.add_argument("--video0", action="store_true", help="Display decoded NV12 frames live on goggles VIDEO0 OLED.")
     ap.add_argument("--frames-dir", type=Path, default=DEFAULT_FRAMES_DIR, help="Local directory to save best/worst decoded PNG frames.")
     ap.add_argument("--no-save-frames", action="store_true", help="Skip pulling best/worst decoded frames from device.")
+    ap.add_argument("--no-signal-sec", type=float, default=None, help="Override no-VTX live soak duration in seconds (default: 20s, or 8s with --quick).")
+    ap.add_argument("--no-signal-freq", type=int, default=5806, help="Channel frequency (MHz) for no-VTX live soak (default: 5806 = R5).")
+    ap.add_argument("--skip-no-signal", action="store_true", help="Skip live no-VTX soak regression tests.")
+    ap.add_argument("--no-signal-only", action="store_true", help="Run only the live no-VTX soak regression tests (skip IQ replay).")
     args = ap.parse_args()
 
     frames_dir = None if args.no_save_frames else args.frames_dir
     view_bin = detect_view_bin(args.serial, args.view_bin)
-    ensure_remote_iq(args.serial, args.remote_iq, args.local_iq)
-
-    suite = list(DEFAULT_SUITE[:2] if args.quick else DEFAULT_SUITE)
-    if args.sec is not None:
-        loop_s = (args.loop_syms * 1056.0 / 27.0e6) if args.loop_syms > 0 else 0.35
-        nloops = max(1, int(args.sec / max(loop_s, 0.1)))
-        suite = [
-            dataclasses.replace(
-                s,
-                sec=args.sec,
-                max_dl_bad=max(s.max_dl_bad, nloops * 4),
-                max_bad_vis=max(s.max_bad_vis, nloops * 2),
-            )
-            for s in suite
-        ]
-
-    print(
-        f"{'SCENARIO':<20} {'RES':<4} {'EVM':>8} {'FPS':>5} {'DL':>7} "
-        f"{'YSTD':>5} {'SPAT':>6} {'UVJ':>5} {'dFRM':>5} {'BVIS':>4} "
-        f"{'NCO_ERR':>8} {'CP':>6}"
-    )
-    print("-" * 102)
+    if not args.no_signal_only:
+        ensure_remote_iq(args.serial, args.remote_iq, args.local_iq)
 
     all_ok = True
-    base_nco_hz: float | None = None
     best_overall: dict[str, object] | None = None
     worst_overall: dict[str, object] | None = None
     worst_clean: dict[str, object] | None = None
-    for sc in suite:
-        ok, m, msg = run_scenario(
-            args.serial, view_bin, args.remote_iq, sc, args.offset,
-            args.loop_syms, args.video0, args.l1c_lite, base_nco_hz, frames_dir,
-            args.boot, args.rpc, args.ants, args.ap, args.cp, args.l1c,
+
+    if not args.no_signal_only:
+        suite = list(DEFAULT_SUITE[:2] if args.quick else DEFAULT_SUITE)
+        if args.sec is not None:
+            loop_s = (args.loop_syms * 1056.0 / 27.0e6) if args.loop_syms > 0 else 0.35
+            nloops = max(1, int(args.sec / max(loop_s, 0.1)))
+            suite = [
+                dataclasses.replace(
+                    s,
+                    sec=args.sec,
+                    max_dl_bad=max(s.max_dl_bad, nloops * 4),
+                    max_bad_vis=max(s.max_bad_vis, nloops * 2),
+                )
+                for s in suite
+            ]
+
+        print(
+            f"{'SCENARIO':<20} {'RES':<4} {'EVM':>8} {'FPS':>5} {'DL':>7} "
+            f"{'YSTD':>5} {'SPAT':>6} {'UVJ':>5} {'dFRM':>5} {'BVIS':>4} "
+            f"{'NCO_ERR':>8} {'CP':>6}"
         )
-        if sc.name == "baseline_static" and m:
-            base_nco_hz = float(m["nco_hz"])
-        if not ok:
-            all_ok = False
-        if m:
-            if "best" in m:
-                b = m["best"]
-                assert isinstance(b, dict)
-                if best_overall is None or float(b["score"]) > float(best_overall["score"]):
-                    best_overall = b
-            if "worst" in m:
-                w = m["worst"]
-                assert isinstance(w, dict)
-                if worst_overall is None or float(w["score"]) < float(worst_overall["score"]):
-                    worst_overall = w
-                if int(m.get("loops", 0)) <= 1 and (
-                    worst_clean is None or float(w["score"]) < float(worst_clean["score"])
-                ):
-                    worst_clean = w
-            dl_s = f"{m['dl_ok']}/{m['dl_bad']}"
-            err_s = "base" if sc.max_nco_rel_err_hz is None else f"{m['nco_err_hz']:+.0f}Hz"
-            cp_s = f"{m['cp_tot']:+d}({m['cp_cnt']})"
-            print(
-                f"{sc.name:<20} {'PASS' if ok else 'FAIL':<4} "
-                f"{m['evm_db']:>6.2f}dB {m['fps']:>5.1f} {dl_s:>7} "
-                f"{m['y_std']:>5.1f} {m['spat_r']:>6.3f} {m['uv_jit']:>5.2f} "
-                f"{m['inter_med']:>5.2f} {m['bad_vis']:>4d} "
-                f"{err_s:>8} {cp_s:>6}"
+        print("-" * 102)
+
+        base_nco_hz: float | None = None
+        for sc in suite:
+            ok, m, msg = run_scenario(
+                args.serial, view_bin, args.remote_iq, sc, args.offset,
+                args.loop_syms, args.video0, args.l1c_lite, base_nco_hz, frames_dir,
+                args.boot, args.rpc, args.ants, args.ap, args.cp, args.l1c,
+            )
+            if sc.name == "baseline_static" and m:
+                base_nco_hz = float(m["nco_hz"])
+            if not ok:
+                all_ok = False
+            if m:
+                if "best" in m:
+                    b = m["best"]
+                    assert isinstance(b, dict)
+                    if best_overall is None or float(b["score"]) > float(best_overall["score"]):
+                        best_overall = b
+                if "worst" in m:
+                    w = m["worst"]
+                    assert isinstance(w, dict)
+                    if worst_overall is None or float(w["score"]) < float(worst_overall["score"]):
+                        worst_overall = w
+                    if int(m.get("loops", 0)) <= 1 and (
+                        worst_clean is None or float(w["score"]) < float(worst_clean["score"])
+                    ):
+                        worst_clean = w
+                dl_s = f"{m['dl_ok']}/{m['dl_bad']}"
+                err_s = "base" if sc.max_nco_rel_err_hz is None else f"{m['nco_err_hz']:+.0f}Hz"
+                cp_s = f"{m['cp_tot']:+d}({m['cp_cnt']})"
+                print(
+                    f"{sc.name:<20} {'PASS' if ok else 'FAIL':<4} "
+                    f"{m['evm_db']:>6.2f}dB {m['fps']:>5.1f} {dl_s:>7} "
+                    f"{m['y_std']:>5.1f} {m['spat_r']:>6.3f} {m['uv_jit']:>5.2f} "
+                    f"{m['inter_med']:>5.2f} {m['bad_vis']:>4d} "
+                    f"{err_s:>8} {cp_s:>6}"
+                )
+                if not ok:
+                    print(f"   -> {msg}")
+            else:
+                print(f"{sc.name:<20} FAIL {msg}")
+
+        print("-" * 102)
+
+    if not args.skip_no_signal:
+        nosig_suite = [
+            dataclasses.replace(
+                s,
+                freq_mhz=args.no_signal_freq,
+                sec=(
+                    args.no_signal_sec
+                    if (args.no_signal_sec is not None and s.name == "nosig_4ant_soak")
+                    else (8.0 if (args.quick and s.name == "nosig_4ant_soak") else s.sec)
+                ),
+            )
+            for s in DEFAULT_NOSIG_SUITE
+        ]
+        print(
+            f"{'NO-SIGNAL LIVE':<20} {'RES':<4} {'DUR':>6} {'RT%':>6} {'OVR':>4} "
+            f"{'RDROP':>5} {'AVG_US':>7} {'DSP_US':>7} {'MAX_US':>7} {'CP_US':>7} "
+            f"{'SKIPS':>5} {'RST':>4}"
+        )
+        print("-" * 102)
+        for nsc in nosig_suite:
+            ok, m, msg = run_no_signal_scenario(
+                args.serial, view_bin, nsc, args.l1c_lite,
+                args.boot, args.rpc, args.ap, args.cp, args.l1c,
             )
             if not ok:
-                print(f"   -> {msg}")
-        else:
-            print(f"{sc.name:<20} FAIL {msg}")
-
-    print("-" * 102)
+                all_ok = False
+            if m:
+                print(
+                    f"{nsc.name:<20} {'PASS' if ok else 'FAIL':<4} "
+                    f"{m['dur_s']:>5.1f}s {m['rt_pct']:>5.1f}% {m['ap_ovr']:>4d} "
+                    f"{m['rdrop']:>5d} {m['ap_avg_us']:>6d}u {m['dsp_avg_us']:>6d}u "
+                    f"{m['max_proc_us']:>6d}u {m['cp_us']:>6d}u "
+                    f"{m['skips']:>5d} {m['restarts']:>4d}"
+                )
+                if not ok:
+                    print(f"   -> {msg}")
+            else:
+                print(f"{nsc.name:<20} FAIL {msg}")
+        print("-" * 102)
     if frames_dir is not None:
         for label, item, fname in (
             ("BEST", best_overall, "best.png"),

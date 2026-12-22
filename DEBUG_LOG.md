@@ -74,3 +74,25 @@
   - Analog DCOC audit: `valid=0x0` (zero false positives, `0x08` preserved), 2-ant 16-bit `before=[0,0,1,0]`, 4-ant 8-bit `before=[7,10,14,13]` Q4.
   - Zero-VTX live streaming: 4-ant **`ap_ovr=0, ap_avg=984 µs [dsp=978 ap=770], max=996 µs, skips=0`**, `pkt_telem tagged=37088/37088`; 2-ant **`ap_ovr=0, ap_avg=662 µs [dsp=656 ap=618], max=689 µs, skips=0`**, `pkt_telem tagged=37088/37088`.
   - Unit & regression checks: `test_hud_4ant` PASS, `test_ofdm_e2e` ALL PASS (6/6), `ofdm_replay_eval.py` **4/4 PASS** (`-21.20..-21.22 dB`, `cp_offset_anchor CP=+8(4) bad_vis=0`), `build_ap_ofdm.py --check --target all` PASS (`ap_ofdm.bin` `139,464 B`, `cp_ofdm.bin` `40,108 B`), `dsp/build_dsp.py --check` PASS, `l1c_ofdm.bin` `21,008 / 65,536 B`. Stock O4 restored cleanly.
+
+## 2026-12-21 — CP `cpw` stall (`bd6bf91`) & no-signal 4-ant AP overrun / false-lock fix
+
+- **Observed on bench (`fpvdangy` Goggles 3 ground test on R5 5806 MHz, 20 s no-signal soak then quad 1–2 m away):**
+  1. Channel estimation (`cpw`) regressed ~17× (`13 → 217 µs` 2-ant, `48 → 145 µs` 4-ant) after the 8-tap Wiener comb interpolator (`67d9f44`). Fixed in `bd6bf91` (`CP ~940 µs` no-signal vs `~2,280 µs`, `cpw 12–16 µs`).
+  2. With `bd6bf91` + `7d250a6` R5 RF tuning, 20 s no-signal soak still overran the AP (`~45/2 s`, `RT ~70%`), triggering the tracking overrun guard; reproduced identically on our Goggles 3 (`G3SDADB`, 10 s live-eval @ 5806 MHz: `ap_ovr=221` = `44.2/2 s`, `RT=73.7%`, `cp=938 µs`, `first_k=7 lap_us=6030`, `restarts=6`).
+- **Root causes:**
+  1. `hook/s2/s2_auto_fe.h:1010` (`s2_auto_cp_acquire`) scanned `528` even offsets × `16` symbols (`8,448` pairs × up to 4 uncached 32-bit SHARERAM reads = `33,792` AXI reads = **`6.03 ms`** on Cortex-M7, 2.5× the `2.43 ms` RXDFE ring depth!) every `32` chunks (`40 ms` → `~45/2 s`) via `hook/ap_ofdm.c:3321`, without refreshing `last_bank_cyc` on miss (`acq_ok == 0`). With `7d250a6` R5 RFIC tuning raising R5 noise floor (`rms=3..7`), all 4 antennas stayed in `cp_mask`, turning every scan into a 6 ms ring-lap stall.
+  2. Unweighted 16-symbol `s2_auto_cp_acquire` sum false-locked on brief 5.8 GHz Wi-Fi bursts on Ch 161 (`5806 MHz`) when one symbol dominated total energy (`restarts=1..6`, `h_rms` 4.5× above thermal floor).
+  3. `S2_AGC_8B_RMS_MUL = 12` (`DEAD_HI = 37.5` LSB) allowed close-range 8-bit soft-clipping, and `s2_agc_ch_tick_peaks_dt` waited for `panic_streak`/`settle_hold` even under sustained rail saturation (`ov_hi >= 16`) when a close VTX powered on after a `+45 dB` no-signal soak.
+- **Fixes applied:**
+  - `hook/s2/s2_auto_fe.h`: Rewrote `s2_auto_cp_acquire()` as a 2-stage coarse-to-fine scan using 64-bit `LDRD` SHARERAM loads (`s2_auto_cp_sample_pair`): Stage 1 stride-8 × 8 syms (`1,056` pairs) + Stage 2 stride-2 `±8` samples × 16 syms (`384` pairs, 5.9× fewer pairs / ~12× fewer AXI transactions), with half-split (`h0`/`h1`) energy stationarity (`<=4×`), positive phase dot-product, and per-half coherence (`>= acq_thr/2`) to reject transient Wi-Fi/switching bursts; raised `S2_CP_COH_ACQ_Q10` to `350` (`420`/`480` for 2/1-ant); restored `S2_AGC_8B_RMS_MUL = 16` (`target ~17.5`, `DEAD_HI = 28` LSB) and added immediate rail-saturation escape (`ov_hi >= 16`) in `s2_agc_ch_tick_peaks_dt()`.
+  - `hook/ap_ofdm.c`: Changed unlocked `fe.acq_cd` from `32u` to `64u` (`80 ms`), tracked `did_acq`, refreshed `last_bank_cyc` after acquire, and guarded `rd_samp` resync strictly to `ring_lapped || lag > ring_samps - 8192u` (preventing false sample-discard RT drops).
+  - `test/ofdm_replay_eval.py`: Added `NoSignalScenario` + `DEFAULT_NOSIG_SUITE` (`nosig_4ant_soak` 20 s R5 `skip_ahead=1, catchup=1` and `nosig_4ant_noskip` 6 s R5 `skip_ahead=0, catchup=0`) enforcing `ap_ovr==0`, `rdrop==0`, `RT>=97%`, `max_proc<=1450 µs`, `restarts==0`.
+- **Verification (DJI Goggles 3 `G3SDADB`, zero external VTX):**
+  - Reproducible builds: `python hook/build_ap_ofdm.py --check` PASS (`ap_ofdm.bin` `158,928 / 163,840 B`, `cp_ofdm.bin` `46,848 / 65,536 B`).
+  - Host tests: `test_ofdm_e2e.cpp` **8/8 PASS** (including `Edge -1dB/ant + Relock 4A`); synthetic `s2_auto_cp_acquire` test **5/5 PASS** (`0/20` noise+CW false locks, `+21 dB` 1-sym Wi-Fi burst rejected `coh=4`, `-1 dB/ant` 4-ant + CW locked exact offset `374/374`, `+20 dB` 4-ant `812/812`, `0 dB/ant` 2-ant 16-bit `158/158`).
+  - Full on-goggles regression (`test/ofdm_replay_eval.py`, 6/6 scenarios **OVERALL: PASS**):
+    - 4 IQ replay scenarios (`ota_r8_2ant_lin.iq`): `baseline_static` `-21.67 dB`, `thermal_ramp_clean` `-21.71 dB`, `cp_offset_anchor` `-21.68 dB` (`bad_vis=0`), `endurance_loop_ramp` `-16.76 dB` (`295/5` DL).
+    - `nosig_4ant_soak` (20.0 s R5 4-ant): **`RT=99.7%`, `OVR=0`, `RDROP=0`, `AVG=981 µs`, `MAX=1,004 µs`, `CP=939 µs`, `SKIPS=0`, `RST=0`**.
+    - `nosig_4ant_noskip` (6.0 s R5 4-ant, `skip_ahead=0, catchup=0`): **`RT=99.2%`, `OVR=0`, `RDROP=0`, `AVG=981 µs`, `MAX=1,001 µs`, `CP=938 µs`, `SKIPS=0`, `RST=0`**.
+  - Restored Goggles 3 cleanly to `stock` O4 mode.
