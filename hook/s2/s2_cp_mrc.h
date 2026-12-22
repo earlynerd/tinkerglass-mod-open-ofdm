@@ -180,10 +180,10 @@ struct s2_cp_mrc_engine {
 
     uint8_t  win_ph[S2_DEMOD_AVG];
     uint8_t  win_good[S2_DEMOD_AVG];
-    uint8_t  fit_ready;
     uint8_t  known_mode;
     uint8_t  known_strange;
     uint8_t  known_locked;
+    uint8_t  pad_k;
     float    dc_bin;
     float    lin_re[S2_CP_MRC_MAX_ANTS][S2_DEMOD_AVG][28]; /* derotated linear comb pilots */
     float    lin_im[S2_CP_MRC_MAX_ANTS][S2_DEMOD_AVG][28];
@@ -193,7 +193,6 @@ struct s2_cp_mrc_engine {
     float    h2_im[S2_CP_MRC_MAX_ANTS][112];
     uint16_t h2_cnt[112];
 
-    float    fit[8][8][8]; /* 8-tap Wiener comb interpolation weights [o][p][i] */
     float    turn_sure[S2_CP_MRC_MAX_ANTS];
 
     float    amp[S2_CP_MRC_MAX_ANTS][113];
@@ -219,53 +218,96 @@ struct s2_cp_mrc_engine {
     uint32_t used_mask;
 };
 
-/* Precompute 8-tap Wiener comb interpolation table (FIT_DELAY=0.85 rad/comb, FIT_NOISE=0.02):
- * denoises comb pilots across frequency (+4.3 dB pilot SNR) while preserving echoes up to +-17 samps. */
-static inline float s2_cp_fit_corr(float d)
-{
-    float x = d * 0.85f;
-    if (s2_fabsf(x) < 1e-5f) return 1.0f;
-    float sn, cs;
-    s2_sincosf(x, &sn, &cs);
-    return sn / x;
-}
-
-static S2_DEMOD_NOINLINE void s2_cp_mrc_init_fit(struct s2_cp_mrc_engine *e)
-{
-    if (e->fit_ready) return;
-    for (int o = 0; o < 8; o++) {
-        for (int p = 0; p < 8; p++) {
-            float a[8][9];
-            float target = (float)o + (float)p * 0.125f;
-            for (int i = 0; i < 8; i++) {
-                for (int j = 0; j < 8; j++) {
-                    a[i][j] = s2_cp_fit_corr((float)(i - j)) + ((i == j) ? 0.02f : 0.0f);
-                }
-                a[i][8] = s2_cp_fit_corr((float)i - target);
-            }
-            for (int i = 0; i < 8; i++) {
-                float inv_p = 1.0f / a[i][i];
-                for (int j = 8; j >= i; j--) a[i][j] *= inv_p;
-                for (int r = 0; r < 8; r++) {
-                    if (r == i) continue;
-                    float f = a[r][i];
-                    for (int j = 8; j >= i; j--) a[r][j] -= f * a[i][j];
-                }
-            }
-            float sum = 0.0f;
-            for (int i = 0; i < 8; i++) sum += a[i][8];
-            float inv_s = 1.0f / sum;
-            for (int i = 0; i < 8; i++) e->fit[o][p][i] = a[i][8] * inv_s;
-        }
-    }
-    e->fit_ready = 1u;
-}
+/* Precomputed 8-tap Wiener comb interpolation table (FIT_DELAY=0.85 rad/comb, FIT_NOISE=0.02):
+ * denoises comb pilots across frequency (+4.3 dB pilot SNR) while preserving echoes up to +-17 samps.
+ * Stored as const .rodata (2 KiB) so cold-start reset pays 0 us (no runtime Gauss-Jordan/sincosf). */
+static const float k_s2_cp_fit[8][8][8] = {
+    {
+        { +0.82229590f, +0.29047236f, -0.03376799f, -0.11012167f, -0.03160285f, +0.05590427f, +0.05161240f, -0.04479240f },
+        { +0.74043030f, +0.32083613f, +0.02052916f, -0.08787347f, -0.04642820f, +0.03328161f, +0.04894958f, -0.02972511f },
+        { +0.66256320f, +0.34654287f, +0.07158449f, -0.06411637f, -0.05771729f, +0.01200064f, +0.04454433f, -0.01540191f },
+        { +0.58859098f, +0.36778280f, +0.11939067f, -0.03904231f, -0.06557956f, -0.00780992f, +0.03860116f, -0.00193380f },
+        { +0.51843554f, +0.38473055f, +0.16392475f, -0.01284601f, -0.07012039f, -0.02601895f, +0.03132412f, +0.01057037f },
+        { +0.45204175f, +0.39754945f, +0.20515066f, +0.01427310f, -0.07144433f, -0.04249386f, +0.02291867f, +0.02200457f },
+        { +0.38937366f, +0.40639576f, +0.24302174f, +0.04210931f, -0.06965835f, -0.05710180f, +0.01359320f, +0.03226649f },
+        { +0.33041203f, +0.41142237f, +0.27748343f, +0.07044937f, -0.06487493f, -0.06971116f, +0.00356019f, +0.04125869f },
+    },
+    {
+        { +0.27515116f, +0.41278264f, +0.30847597f, +0.09907158f, -0.05721501f, -0.08019337f, -0.00696305f, +0.04889007f },
+        { +0.22359586f, +0.41063362f, +0.33593756f, +0.12774540f, -0.04681083f, -0.08842520f, -0.01775400f, +0.05507757f },
+        { +0.17575833f, +0.40513945f, +0.35980755f, +0.15623139f, -0.03380863f, -0.09429120f, -0.02858507f, +0.05974818f },
+        { +0.13165501f, +0.39647412f, +0.38002986f, +0.18428174f, -0.01837108f, -0.09768654f, -0.03922416f, +0.06284107f },
+        { +0.09130305f, +0.38482442f, +0.39655676f, +0.21164128f, -0.00067951f, -0.09852026f, -0.04943576f, +0.06431002f },
+        { +0.05471684f, +0.37039199f, +0.40935272f, +0.23804919f, +0.01906439f, -0.09671856f, -0.05898258f, +0.06412598f },
+        { +0.02190434f, +0.35339543f, +0.41839850f, +0.26324126f, +0.04063716f, -0.09222849f, -0.06762779f, +0.06227960f },
+        { -0.00713669f, +0.33407152f, +0.42369503f, +0.28695264f, +0.06379283f, -0.08502149f, -0.07513773f, +0.05878387f },
+    },
+    {
+        { -0.03242239f, +0.31267601f, +0.42526758f, +0.30892169f, +0.08826289f, -0.07509711f, -0.08128524f, +0.05367656f },
+        { -0.05398643f, +0.28948367f, +0.42316943f, +0.32889375f, +0.11375690f, -0.06248636f, -0.08585344f, +0.04702248f },
+        { -0.07188343f, +0.26478755f, +0.41748524f, +0.34662604f, +0.13996416f, -0.04725488f, -0.08863992f, +0.03891525f },
+        { -0.08619206f, +0.23889731f, +0.40833396f, +0.36189255f, +0.16655608f, -0.02950538f, -0.08946121f, +0.02947876f },
+        { -0.09701755f, +0.21213679f, +0.39587095f, +0.37448943f, +0.19318961f, -0.00937959f, -0.08815747f, +0.01886780f },
+        { -0.10449367f, +0.18484060f, +0.38028932f, +0.38424030f, +0.21951163f, +0.01294082f, -0.08459705f, +0.00726806f },
+        { -0.10878386f, +0.15734987f, +0.36181980f, +0.39100149f, +0.24516405f, +0.03723429f, -0.07868090f, -0.00510477f },
+        { -0.11008145f, +0.13000728f, +0.34073028f, +0.39466682f, +0.26978979f, +0.06324060f, -0.07034650f, -0.01800681f },
+    },
+    {
+        { -0.10860899f, +0.10315150f, +0.31732306f, +0.39517194f, +0.29303914f, +0.09066327f, -0.05957121f, -0.03116874f },
+        { -0.10461640f, +0.07711118f, +0.29193190f, +0.39249751f, +0.31457669f, +0.11917320f, -0.04637465f, -0.04429939f },
+        { -0.09837825f, +0.05219878f, +0.26491696f, +0.38667148f, +0.33408794f, +0.14841352f, -0.03082018f, -0.05709025f },
+        { -0.09018994f, +0.02870441f, +0.23665944f, +0.37777027f, +0.35128614f, +0.17800540f, -0.01301511f, -0.06922061f },
+        { -0.08036316f, +0.00689018f, +0.20755474f, +0.36591825f, +0.36591825f, +0.20755474f, +0.00689018f, -0.08036316f },
+        { -0.06922061f, -0.01301511f, +0.17800540f, +0.35128614f, +0.37777027f, +0.23665944f, +0.02870441f, -0.09018994f },
+        { -0.05709025f, -0.03082018f, +0.14841352f, +0.33408794f, +0.38667148f, +0.26491696f, +0.05219878f, -0.09837825f },
+        { -0.04429939f, -0.04637465f, +0.11917320f, +0.31457669f, +0.39249751f, +0.29193190f, +0.07711118f, -0.10461640f },
+    },
+    {
+        { -0.03116874f, -0.05957121f, +0.09066327f, +0.29303914f, +0.39517194f, +0.31732306f, +0.10315150f, -0.10860899f },
+        { -0.01800681f, -0.07034650f, +0.06324060f, +0.26978979f, +0.39466682f, +0.34073028f, +0.13000728f, -0.11008145f },
+        { -0.00510477f, -0.07868090f, +0.03723429f, +0.24516405f, +0.39100149f, +0.36181980f, +0.15734987f, -0.10878386f },
+        { +0.00726806f, -0.08459705f, +0.01294082f, +0.21951163f, +0.38424030f, +0.38028932f, +0.18484060f, -0.10449367f },
+        { +0.01886780f, -0.08815747f, -0.00937959f, +0.19318961f, +0.37448943f, +0.39587095f, +0.21213679f, -0.09701755f },
+        { +0.02947876f, -0.08946121f, -0.02950538f, +0.16655608f, +0.36189255f, +0.40833396f, +0.23889731f, -0.08619206f },
+        { +0.03891525f, -0.08863992f, -0.04725488f, +0.13996416f, +0.34662604f, +0.41748524f, +0.26478755f, -0.07188343f },
+        { +0.04702248f, -0.08585344f, -0.06248636f, +0.11375690f, +0.32889375f, +0.42316943f, +0.28948367f, -0.05398643f },
+    },
+    {
+        { +0.05367656f, -0.08128524f, -0.07509711f, +0.08826289f, +0.30892169f, +0.42526758f, +0.31267601f, -0.03242239f },
+        { +0.05878387f, -0.07513773f, -0.08502149f, +0.06379283f, +0.28695264f, +0.42369503f, +0.33407152f, -0.00713669f },
+        { +0.06227960f, -0.06762779f, -0.09222849f, +0.04063716f, +0.26324126f, +0.41839850f, +0.35339543f, +0.02190434f },
+        { +0.06412598f, -0.05898258f, -0.09671856f, +0.01906439f, +0.23804919f, +0.40935272f, +0.37039199f, +0.05471684f },
+        { +0.06431002f, -0.04943576f, -0.09852026f, -0.00067951f, +0.21164128f, +0.39655676f, +0.38482442f, +0.09130305f },
+        { +0.06284107f, -0.03922416f, -0.09768654f, -0.01837108f, +0.18428174f, +0.38002986f, +0.39647412f, +0.13165501f },
+        { +0.05974818f, -0.02858507f, -0.09429120f, -0.03380863f, +0.15623139f, +0.35980755f, +0.40513945f, +0.17575833f },
+        { +0.05507757f, -0.01775400f, -0.08842520f, -0.04681083f, +0.12774540f, +0.33593756f, +0.41063362f, +0.22359586f },
+    },
+    {
+        { +0.04889007f, -0.00696305f, -0.08019337f, -0.05721501f, +0.09907158f, +0.30847597f, +0.41278264f, +0.27515116f },
+        { +0.04125869f, +0.00356019f, -0.06971116f, -0.06487493f, +0.07044937f, +0.27748343f, +0.41142237f, +0.33041203f },
+        { +0.03226649f, +0.01359320f, -0.05710180f, -0.06965835f, +0.04210931f, +0.24302174f, +0.40639576f, +0.38937366f },
+        { +0.02200457f, +0.02291867f, -0.04249386f, -0.07144433f, +0.01427310f, +0.20515066f, +0.39754945f, +0.45204175f },
+        { +0.01057037f, +0.03132412f, -0.02601895f, -0.07012039f, -0.01284601f, +0.16392475f, +0.38473055f, +0.51843554f },
+        { -0.00193380f, +0.03860116f, -0.00780992f, -0.06557956f, -0.03904231f, +0.11939067f, +0.36778280f, +0.58859098f },
+        { -0.01540191f, +0.04454433f, +0.01200064f, -0.05771729f, -0.06411637f, +0.07158449f, +0.34654287f, +0.66256320f },
+        { -0.02972511f, +0.04894958f, +0.03328161f, -0.04642820f, -0.08787347f, +0.02052916f, +0.32083613f, +0.74043030f },
+    },
+    {
+        { -0.04479240f, +0.05161240f, +0.05590427f, -0.03160285f, -0.11012167f, -0.03376799f, +0.29047236f, +0.82229590f },
+        { -0.06049098f, +0.05232555f, +0.07974289f, -0.01312418f, -0.13066952f, -0.09131772f, +0.25524083f, +0.90829313f },
+        { -0.07670637f, +0.05087644f, +0.10467513f, +0.00913618f, -0.14932354f, -0.15215151f, +0.21490507f, +0.99858862f },
+        { -0.09332223f, +0.04704398f, +0.13058223f, +0.03532191f, -0.16588508f, -0.21632440f, +0.16919687f, +1.09338677f },
+        { -0.11021998f, +0.04059507f, +0.15734887f, +0.06559649f, -0.18014707f, -0.28391811f, +0.11780947f, +1.19293523f },
+        { -0.12727807f, +0.03128029f, +0.18486297f, +0.10014814f, -0.19188991f, -0.35504469f, +0.06038968f, +1.29753160f },
+        { -0.14437100f, +0.01882900f, +0.21301514f, +0.13919558f, -0.20087701f, -0.42985082f, -0.00347149f, +1.40753067f },
+        { -0.16136788f, +0.00294343f, +0.24169806f, +0.18299469f, -0.20684920f, -0.50852293f, -0.07424992f, +1.52335370f },
+    },
+};
 
 static inline void s2_cp_mrc_engine_reset(struct s2_cp_mrc_engine *e,
                                           uint32_t ants, int32_t sh,
                                           uint32_t track, uint32_t slip_mode, uint32_t level_mode)
 {
-    s2_cp_mrc_init_fit(e);
     e->ants          = (ants == 4u) ? 4u : ((ants == 2u) ? 2u : 1u);
     e->sh            = sh;
     e->track         = track;
@@ -505,16 +547,20 @@ static inline int s2_cp_dc_comb(float dc_bin)
     return (s2_fabsf(k_n - dc_bin) <= 1.5f) ? n : -1;
 }
 
+/* Optional cooperative callback so CP can ingest a new GPRE bank with <25 us latency */
+typedef void (*s2_cp_mrc_poll_fn)(void *ctx);
+
 /*
  * 8-tap Wiener comb-to-carrier channel interpolator (FIT_DELAY=0.85 rad/comb, FIT_NOISE=0.02):
  *   - Removes mean delay turn^n before interpolating so large CP offsets never distort the filter
  *   - Cubic-interpolates empty DC-hole comb bin n=55 (k=-4) and any receiver DC-hit comb bin
  *   - Outputs conjugated H_conj = (hr_out, hi_out) and |H|^2 = a2_out across all 896 bins
+ *   - Hoists the 8 comb taps into FP registers outside p=0..7 and polls poll_cb every 16 comb bins
  */
-static S2_DEMOD_NOINLINE void s2_cp_mrc_fit_carriers(const struct s2_cp_mrc_engine *e,
-                                                     const float *hcr, const float *hci,
+static S2_DEMOD_NOINLINE void s2_cp_mrc_fit_carriers(const float *hcr, const float *hci,
                                                      float turn_r, float turn_i, int dc_fill,
-                                                     float *hr_out, float *hi_out, float *a2_out)
+                                                     float *hr_out, float *hi_out, float *a2_out,
+                                                     s2_cp_mrc_poll_fn poll_cb, void *poll_ctx)
 {
     float tr[112], ti[112];
     tr[0] = 1.0f;
@@ -531,12 +577,6 @@ static S2_DEMOD_NOINLINE void s2_cp_mrc_fit_carriers(const struct s2_cp_mrc_engi
         float m1 = 0.5f * (1.0f - sr);
         sr = s2_sqrtf(s2_fmaxf(0.0f, p1));
         si = s2_copysignf(s2_sqrtf(s2_fmaxf(0.0f, m1)), si);
-    }
-    float fr[8], fi[8];
-    fr[0] = 1.0f; fi[0] = 0.0f;
-    for (int p = 0; p < 7; p++) {
-        fr[p + 1] = fr[p] * sr - fi[p] * si;
-        fi[p + 1] = fr[p] * si + fi[p] * sr;
     }
 
     /* Remove mean delay turn^n from comb channel */
@@ -555,22 +595,32 @@ static S2_DEMOD_NOINLINE void s2_cp_mrc_fit_carriers(const struct s2_cp_mrc_engi
     }
 
     for (int n = 0; n < 112; n++) {
+        if (((n & 15) == 0) && n > 0 && poll_cb) poll_cb(poll_ctx);
         const int at = (n < 3) ? 0 : ((n > 107) ? 104 : (n - 3));
         const int o  = n - at;
-        const float tn_r = tr[n], tn_i = ti[n];
-        const int base = n << 3;
-        for (int p = 0; p < 8; p++) {
-            const float *fw = e->fit[o][p];
-            float r = fw[0] * hr[at + 0] + fw[1] * hr[at + 1] + fw[2] * hr[at + 2] + fw[3] * hr[at + 3]
-                    + fw[4] * hr[at + 4] + fw[5] * hr[at + 5] + fw[6] * hr[at + 6] + fw[7] * hr[at + 7];
-            float q = fw[0] * hi[at + 0] + fw[1] * hi[at + 1] + fw[2] * hi[at + 2] + fw[3] * hi[at + 3]
-                    + fw[4] * hi[at + 4] + fw[5] * hi[at + 5] + fw[6] * hi[at + 6] + fw[7] * hi[at + 7];
-            float wr = fr[p] * tn_r - fi[p] * tn_i;
-            float wi = fr[p] * tn_i + fi[p] * tn_r;
+        const float h0r = hr[at + 0], h1r = hr[at + 1], h2r = hr[at + 2], h3r = hr[at + 3];
+        const float h4r = hr[at + 4], h5r = hr[at + 5], h6r = hr[at + 6], h7r = hr[at + 7];
+        const float h0i = hi[at + 0], h1i = hi[at + 1], h2i = hi[at + 2], h3i = hi[at + 3];
+        const float h4i = hi[at + 4], h5i = hi[at + 5], h6i = hi[at + 6], h7i = hi[at + 7];
+        float wr = tr[n], wi = ti[n];
+        const float *fw = k_s2_cp_fit[o][0];
+        float *or_p = hr_out + (n << 3);
+        float *oi_p = hi_out + (n << 3);
+        float *oa_p = a2_out + (n << 3);
+        for (int p = 0; p < 8; p++, fw += 8) {
+            float f0 = fw[0], f1 = fw[1], f2 = fw[2], f3 = fw[3];
+            float f4 = fw[4], f5 = fw[5], f6 = fw[6], f7 = fw[7];
+            float r = f0 * h0r + f1 * h1r + f2 * h2r + f3 * h3r
+                    + f4 * h4r + f5 * h5r + f6 * h6r + f7 * h7r;
+            float q = f0 * h0i + f1 * h1i + f2 * h2i + f3 * h3i
+                    + f4 * h4i + f5 * h5i + f6 * h6i + f7 * h7i;
             /* Store conj(H) = (r*wr - q*wi, -(r*wi + q*wr)) and |H|^2 = r^2 + q^2 */
-            hr_out[base + p] =  (r * wr - q * wi);
-            hi_out[base + p] = -(r * wi + q * wr);
-            a2_out[base + p] =  r * r + q * q;
+            or_p[p] =  (r * wr - q * wi);
+            oi_p[p] = -(r * wi + q * wr);
+            oa_p[p] =  r * r + q * q;
+            float nwr = wr * sr - wi * si;
+            wi = wr * si + wi * sr;
+            wr = nwr;
         }
     }
 }
@@ -682,9 +732,6 @@ static S2_DEMOD_NOINLINE void s2_cp_mrc_unwrap_viterbi_ant(float *amp, float *ur
     }
 }
 
-/* Optional inter-antenna cooperative callback so CP can ingest a new GPRE bank with <50 us latency */
-typedef void (*s2_cp_mrc_poll_fn)(void *ctx);
-
 /*
  * Full (or slope-only rebake) 1/2/4-antenna MRC weight builder -> contiguous Q15 `W0..W(ants-1)`
  * at `w_out_base` (`ants * 4096 B`, 64B aligned, stride `0x1000` per antenna for `OP_OFDM_MRC4_COMBINE`!).
@@ -735,7 +782,6 @@ static S2_DEMOD_NOINLINE void s2_cp_mrc_engine_build_weights(struct s2_cp_mrc_en
     int do_ch_est = (!rebake_only || !e->weights_valid) ? 1 : 0;
     uint32_t n_slots = 0u, s0 = 0u, good_ph_mask = 0u;
     if (do_ch_est) {
-        if (!e->fit_ready) s2_cp_mrc_init_fit(e);
         /* Always average full 32-symbol (1.25 ms) sliding window = 8 comb hits/pilot + 16 continual
          * pilots (+6 dB channel-est & anchor SNR vs 8-sym window!), while keeping fast refresh
          * cadence (every 16 or 32 syms). Exclude faded/bad slots; if any comb phase has 0 good
@@ -756,14 +802,12 @@ static S2_DEMOD_NOINLINE void s2_cp_mrc_engine_build_weights(struct s2_cp_mrc_en
         }
     }
     if (do_ch_est) {
-        /* 1. Re-sum comb window (linear coherent with known 0x2b1u LFSR signs first!) */
-        for (int n = 0; n < 112; n++) {
-            for (uint32_t a = 0u; a < ants; a++) {
-                e->h2_re[a][n] = 0.0f;
-                e->h2_im[a][n] = 0.0f;
-            }
-            e->h2_cnt[n] = 0u;
+        /* 1. Re-sum comb window (linear coherent; apply known 0x2b1u LFSR signs once at normalization) */
+        for (uint32_t a = 0u; a < ants; a++) {
+            float *hr_a = e->h2_re[a], *hi_a = e->h2_im[a];
+            for (int n = 0; n < 112; n++) { hr_a[n] = 0.0f; hi_a[n] = 0.0f; }
         }
+        for (int n = 0; n < 112; n++) e->h2_cnt[n] = 0u;
         const int use_good_only = (good_ph_mask == 0x0fu) ? 1 : 0;
         float pil_r[S2_CP_MRC_MAX_ANTS][24], pil_i[S2_CP_MRC_MAX_ANTS][24];
         for (uint32_t a = 0u; a < ants; a++) {
@@ -771,23 +815,25 @@ static S2_DEMOD_NOINLINE void s2_cp_mrc_engine_build_weights(struct s2_cp_mrc_en
         }
         uint32_t pil_cnt = 0u;
         for (uint32_t i = 0u; i < n_slots; i++) {
+            if (((i & 7u) == 0u) && i > 0u && poll_cb) poll_cb(poll_ctx);
             const uint32_t s = (s0 + i) & (S2_DEMOD_AVG - 1u);
             if (use_good_only && !e->win_good[s]) continue;
             int ph_s = (int)e->win_ph[s];
-            for (int n = ph_s; n < 112; n += 4) {
-                int idx = n >> 2;
-                float sg = s2_cp_comb_sign(n);
-                for (uint32_t a = 0u; a < ants; a++) {
-                    e->h2_re[a][n] += e->lin_re[a][s][idx] * sg;
-                    e->h2_im[a][n] += e->lin_im[a][s][idx] * sg;
+            for (int n = ph_s; n < 112; n += 4) e->h2_cnt[n]++;
+            for (uint32_t a = 0u; a < ants; a++) {
+                const float *lr = e->lin_re[a][s], *li = e->lin_im[a][s];
+                float *hr_a = e->h2_re[a], *hi_a = e->h2_im[a];
+                for (int idx = 0, n = ph_s; idx < 28; idx++, n += 4) {
+                    hr_a[n] += lr[idx];
+                    hi_a[n] += li[idx];
                 }
-                e->h2_cnt[n]++;
             }
             if ((s & 1u) == 0u) {
                 for (uint32_t a = 0u; a < ants; a++) {
+                    const float *pr = e->pil_re[a][s], *pi_s = e->pil_im[a][s];
                     for (int pi = 0; pi < 24; pi++) {
-                        pil_r[a][pi] += e->pil_re[a][s][pi];
-                        pil_i[a][pi] += e->pil_im[a][s][pi];
+                        pil_r[a][pi] += pr[pi];
+                        pil_i[a][pi] += pi_s[pi];
                     }
                 }
                 pil_cnt++;
@@ -812,14 +858,19 @@ static S2_DEMOD_NOINLINE void s2_cp_mrc_engine_build_weights(struct s2_cp_mrc_en
         }
         if (poll_cb) poll_cb(poll_ctx);
 
-        /* Normalize linear comb averages and test whether the transmitter matches the 0x2b1u LFSR signs.
+        /* Normalize linear comb averages and apply 0x2b1u LFSR signs once per comb bin.
          * Real HDZero VTXs match 112/112 signs (agree_lin ~0.70..0.99 even at 0 dB/ant), giving zero
          * squaring SNR loss (+3..5 dB!) and zero 180-deg root flips; non-matching TXs fall back cleanly. */
+        float inv_sgn[112];
         for (int n = 0; n < 112; n++) {
             float inv_c = (e->h2_cnt[n] > 0u) ? (1.0f / (float)e->h2_cnt[n]) : 0.0f;
-            for (uint32_t a = 0u; a < ants; a++) {
-                e->h2_re[a][n] *= inv_c;
-                e->h2_im[a][n] *= inv_c;
+            inv_sgn[n] = inv_c * s2_cp_comb_sign(n);
+        }
+        for (uint32_t a = 0u; a < ants; a++) {
+            float *hr_a = e->h2_re[a], *hi_a = e->h2_im[a];
+            for (int n = 0; n < 112; n++) {
+                hr_a[n] *= inv_sgn[n];
+                hi_a[n] *= inv_sgn[n];
             }
         }
         float lin_sr = 0.0f, lin_si = 0.0f, lin_pw = 1e-30f;
@@ -899,19 +950,8 @@ static S2_DEMOD_NOINLINE void s2_cp_mrc_engine_build_weights(struct s2_cp_mrc_en
                 float ti = (am > 0.0f) ? (asi / am) : 0.0f;
 
                 /* 8-tap Wiener comb interpolation (fills n=55 DC hole + receiver DC comb bin) */
-                s2_cp_mrc_fit_carriers(e, hcr, hci, tr, ti, dc_fill, e->g_re[a], e->g_im[a], e->a2[a]);
-
-                /* Populate amp/ur/ui for CSI snapshot from Wiener-cleaned comb bins */
-                for (int n = 0; n < 112; n++) {
-                    float hr = e->g_re[a][n << 3];
-                    float hi = -e->g_im[a][n << 3];
-                    float mg = s2_sqrtf(hr * hr + hi * hi);
-                    e->amp[a][n] = mg;
-                    float im = (mg > 1e-30f) ? (1.0f / mg) : 0.0f;
-                    e->ur[a][n] = (mg > 1e-30f) ? (hr * im) : 1.0f;
-                    e->ui[a][n] = (mg > 1e-30f) ? (hi * im) : 0.0f;
-                }
-                e->amp[a][112] = e->amp[a][111];
+                s2_cp_mrc_fit_carriers(hcr, hci, tr, ti, dc_fill, e->g_re[a], e->g_im[a], e->a2[a],
+                                       poll_cb, poll_ctx);
                 e->agree[a][0] = 1.0f;
                 e->agree[a][1] = 1.0f;
             }
@@ -972,7 +1012,8 @@ static S2_DEMOD_NOINLINE void s2_cp_mrc_engine_build_weights(struct s2_cp_mrc_en
                     hcr[n] = e->amp[a][n] * e->ur[a][n];
                     hci[n] = e->amp[a][n] * e->ui[a][n];
                 }
-                s2_cp_mrc_fit_carriers(e, hcr, hci, tr, ti, dc_fill, e->g_re[a], e->g_im[a], e->a2[a]);
+                s2_cp_mrc_fit_carriers(hcr, hci, tr, ti, dc_fill, e->g_re[a], e->g_im[a], e->a2[a],
+                                       poll_cb, poll_ctx);
             }
             if (poll_cb) poll_cb(poll_ctx);
 
@@ -1058,55 +1099,97 @@ static S2_DEMOD_NOINLINE void s2_cp_mrc_engine_build_weights(struct s2_cp_mrc_en
     /* Combine per-subcarrier MMSE-regularized MRC weights + bake slope exp(+j*(wph*(k+1) - g_cur*k)).
      * Datalink carriers (K=-11..-9 -> j=433..435) use true per-carrier H with matched-filter SNR
      * weighting (|H|^2 / mean_q) so faded/notched OSD symbols attenuate cleanly into Viterbi! */
-    float sn, cs, dsn, dcs;
-    s2_sincosf_fast(wph * (-443.0f) - g_cur * (-444.0f), &sn, &cs);
-    s2_sincosf_fast(wph - g_cur, &dsn, &dcs);
-    float max_mag = 1e-30f, sum_mag = 0.0f;
-    uint32_t cnt_mag = 0u;
-    float w_half[2][S2_CP_MRC_MAX_ANTS];
-    for (uint32_t a = 0u; a < ants; a++) {
-        w_half[0][a] = e->wn[a] * e->agree[a][0];
-        w_half[1][a] = e->wn[a] * e->agree[a][1];
-    }
-
-    for (int j = 0; j < S2_DEMOD_NB; j++) {
-        if (((j & 63) == 0) && j > 0 && poll_cb) poll_cb(poll_ctx);
-        const float *wh = w_half[(j >= 444) ? 1 : 0];
-        float q_sum = 1e-30f;
-        for (uint32_t a = 0u; a < ants; a++) {
-            q_sum += e->a2[a][j] * e->wn[a];
+    float inv_q[S2_DEMOD_NB];
+    if (ants == 4u) {
+        const float w0 = e->wn[0], w1 = e->wn[1], w2 = e->wn[2], w3 = e->wn[3];
+        const float *a0 = e->a2[0], *a1 = e->a2[1], *a2p = e->a2[2], *a3 = e->a2[3];
+        for (int j = 0; j < S2_DEMOD_NB; j++) {
+            if (((j & 255) == 0) && j > 0 && poll_cb) poll_cb(poll_ctx);
+            float q_sum = a0[j] * w0 + a1[j] * w1 + a2p[j] * w2 + a3[j] * w3 + reg;
+            inv_q[j] = 1.0f / q_sum;
         }
-        float inv_q = (j >= 433 && j <= 435)
-                    ? s2_fminf(inv_mean_q, 4.0f / (q_sum + reg))
-                    : (1.0f / (q_sum + reg));
-        float m_bin = 0.0f;
-        int in_data = (j < 436 || j > 447);
-        for (uint32_t a = 0u; a < ants; a++) {
-            float fa = wh[a] * inv_q;
-            float ra = e->g_re[a][j] * fa;
-            float ia = e->g_im[a][j] * fa;
+    } else if (ants == 2u) {
+        const float w0 = e->wn[0], w1 = e->wn[1];
+        const float *a0 = e->a2[0], *a1 = e->a2[1];
+        for (int j = 0; j < S2_DEMOD_NB; j++) {
+            if (((j & 255) == 0) && j > 0 && poll_cb) poll_cb(poll_ctx);
+            float q_sum = a0[j] * w0 + a1[j] * w1 + reg;
+            inv_q[j] = 1.0f / q_sum;
+        }
+    } else {
+        const float w0 = e->wn[0];
+        const float *a0 = e->a2[0];
+        for (int j = 0; j < S2_DEMOD_NB; j++) {
+            if (((j & 255) == 0) && j > 0 && poll_cb) poll_cb(poll_ctx);
+            inv_q[j] = 1.0f / (a0[j] * w0 + reg);
+        }
+    }
+    for (int j = 433; j <= 435; j++) {
+        inv_q[j] = s2_fminf(inv_mean_q, 4.0f * inv_q[j]);
+    }
+    if (poll_cb) poll_cb(poll_ctx);
+
+    float sn0, cs0, dsn, dcs;
+    s2_sincosf_fast(wph * (-443.0f) - g_cur * (-444.0f), &sn0, &cs0);
+    s2_sincosf_fast(wph - g_cur, &dsn, &dcs);
+    float max_mag = 1e-30f;
+    float m_bin[S2_DEMOD_NB];
+    for (int j = 0; j < S2_DEMOD_NB; j++) m_bin[j] = 0.0f;
+
+    for (uint32_t a = 0u; a < ants; a++) {
+        const float wh0 = e->wn[a] * e->agree[a][0];
+        const float wh1 = e->wn[a] * e->agree[a][1];
+        const float *gr = e->g_re[a], *gi = e->g_im[a];
+        float *cr_a = e->c_re[a], *ci_a = e->c_im[a];
+        float cs = cs0, sn = sn0;
+        for (int j = 0; j < 444; j++) {
+            if (((j & 255) == 0) && j > 0 && poll_cb) poll_cb(poll_ctx);
+            float fa = wh0 * inv_q[j];
+            float ra = gr[j] * fa;
+            float ia = gi[j] * fa;
             float cr = ra * cs - ia * sn;
             float ci = ra * sn + ia * cs;
-            e->c_re[a][j] = cr;
-            e->c_im[a][j] = ci;
-            if (in_data) {
+            cr_a[j] = cr;
+            ci_a[j] = ci;
+            if (j < 436) {
                 float acr = s2_fabsf(cr), aci = s2_fabsf(ci);
                 float am  = s2_fmaxf(acr, aci);
                 if (am > max_mag) max_mag = am;
                 float l1 = acr + aci;
-                if (l1 > m_bin) m_bin = l1;
+                if (l1 > m_bin[j]) m_bin[j] = l1;
             }
+            float ncs = cs * dcs - sn * dsn;
+            sn = cs * dsn + sn * dcs;
+            cs = ncs;
         }
-        if (in_data) {
-            sum_mag += m_bin;
-            cnt_mag++;
+        if (poll_cb) poll_cb(poll_ctx);
+        for (int j = 444; j < S2_DEMOD_NB; j++) {
+            if (((j & 255) == 0) && poll_cb) poll_cb(poll_ctx);
+            float fa = wh1 * inv_q[j];
+            float ra = gr[j] * fa;
+            float ia = gi[j] * fa;
+            float cr = ra * cs - ia * sn;
+            float ci = ra * sn + ia * cs;
+            cr_a[j] = cr;
+            ci_a[j] = ci;
+            if (j > 447) {
+                float acr = s2_fabsf(cr), aci = s2_fabsf(ci);
+                float am  = s2_fmaxf(acr, aci);
+                if (am > max_mag) max_mag = am;
+                float l1 = acr + aci;
+                if (l1 > m_bin[j]) m_bin[j] = l1;
+            }
+            float ncs = cs * dcs - sn * dsn;
+            sn = cs * dsn + sn * dcs;
+            cs = ncs;
         }
-        float ncs = cs * dcs - sn * dsn;
-        sn = cs * dsn + sn * dcs;
-        cs = ncs;
+        if (poll_cb) poll_cb(poll_ctx);
     }
 
-    if (poll_cb) poll_cb(poll_ctx);
+    float sum_mag = 0.0f;
+    for (int j = 0; j < 436; j++) sum_mag += m_bin[j];
+    for (int j = 448; j < S2_DEMOD_NB; j++) sum_mag += m_bin[j];
+    const uint32_t cnt_mag = (uint32_t)(S2_DEMOD_NB - 12);
 
     /* 6. Quantize conjugated Q15 weights into contiguous 4 KiB-strided W0..W(ants-1) in 2 linear spans */
     float mean_mag = (cnt_mag > 0u) ? (sum_mag / (float)cnt_mag) : max_mag;
@@ -1123,7 +1206,7 @@ static S2_DEMOD_NOINLINE void s2_cp_mrc_engine_build_weights(struct s2_cp_mrc_en
         const float *cr_a = e->c_re[a];
         const float *ci_a = e->c_im[a];
         for (int j = 0; j < n_lo; j++) {
-            if (((j & 255) == 0) && j > 0 && poll_cb) poll_cb(poll_ctx);
+            if (((j & 127) == 0) && j > 0 && poll_cb) poll_cb(poll_ctx);
             float cr = cr_a[j], ci = ci_a[j], ka = sc;
             if (s2_fabsf(cr) > clip_thr || s2_fabsf(ci) > clip_thr) {
                 float m2 = (cr * cr + ci * ci) * sc * sc;
@@ -1135,7 +1218,7 @@ static S2_DEMOD_NOINLINE void s2_cp_mrc_engine_build_weights(struct s2_cp_mrc_en
         }
         if (poll_cb) poll_cb(poll_ctx);
         for (int j = n_lo; j < S2_DEMOD_NB; j++) {
-            if (((j & 255) == 0) && poll_cb) poll_cb(poll_ctx);
+            if (((j & 127) == 0) && poll_cb) poll_cb(poll_ctx);
             float cr = cr_a[j], ci = ci_a[j], ka = sc;
             if (s2_fabsf(cr) > clip_thr || s2_fabsf(ci) > clip_thr) {
                 float m2 = (cr * cr + ci * ci) * sc * sc;
@@ -1197,9 +1280,8 @@ static S2_DEMOD_NOINLINE void s2_cp_mrc_write_csi_snap(volatile struct s2_csi_sn
     float max_h = 1e-30f;
     for (uint32_t a = 0u; a < e->ants; a++) {
         for (int n = 0; n < 112; n++) {
-            float am = e->amp[a][n];
-            float ar = s2_fabsf(am * e->ur[a][n]);
-            float ai = s2_fabsf(am * e->ui[a][n]);
+            float ar = s2_fabsf(e->g_re[a][n << 3]);
+            float ai = s2_fabsf(e->g_im[a][n << 3]);
             float m  = s2_fmaxf(ar, ai);
             if (m > max_h) max_h = m;
         }
@@ -1210,10 +1292,9 @@ static S2_DEMOD_NOINLINE void s2_cp_mrc_write_csi_snap(volatile struct s2_csi_sn
     for (uint32_t a = 0u; a < S2_CP_MRC_MAX_ANTS; a++) {
         if (a < e->ants) {
             for (int n = 0; n < 112; n++) {
-                float agr = e->agree[a][(n < 56) ? 0 : 1];
-                float k   = e->amp[a][n] * agr * h_sc;
-                uint32_t qr = (uint16_t)s2_clamp_i16((int32_t)(e->ur[a][n] * k));
-                uint32_t qi = (uint16_t)s2_clamp_i16((int32_t)(e->ui[a][n] * k));
+                float k = e->agree[a][(n < 56) ? 0 : 1] * h_sc;
+                uint32_t qr = (uint16_t)s2_clamp_i16((int32_t)(e->g_re[a][n << 3] * k));
+                uint32_t qi = (uint16_t)s2_clamp_i16((int32_t)(-e->g_im[a][n << 3] * k));
                 snap->h_comb_q15[a][n] = qr | (qi << 16);
             }
         } else {
