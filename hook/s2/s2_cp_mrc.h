@@ -547,8 +547,9 @@ static inline int s2_cp_dc_comb(float dc_bin)
     return (s2_fabsf(k_n - dc_bin) <= 1.5f) ? n : -1;
 }
 
-/* Optional cooperative callback so CP can ingest a new GPRE bank with <25 us latency */
-typedef void (*s2_cp_mrc_poll_fn)(void *ctx);
+/* Optional cooperative callback so CP can ingest a new GPRE bank with <25 us latency;
+ * returns non-zero if a RESET/SHIFT_REF/FLUSH_RING aborted the in-progress weight build. */
+typedef int (*s2_cp_mrc_poll_fn)(void *ctx);
 
 /*
  * 8-tap Wiener comb-to-carrier channel interpolator (FIT_DELAY=0.85 rad/comb, FIT_NOISE=0.02):
@@ -556,11 +557,12 @@ typedef void (*s2_cp_mrc_poll_fn)(void *ctx);
  *   - Cubic-interpolates empty DC-hole comb bin n=55 (k=-4) and any receiver DC-hit comb bin
  *   - Outputs conjugated H_conj = (hr_out, hi_out) and |H|^2 = a2_out across all 896 bins
  *   - Hoists the 8 comb taps into FP registers outside p=0..7 and polls poll_cb every 16 comb bins
+ *   - Returns 1 immediately if poll_cb signals abort, else 0.
  */
-static S2_DEMOD_NOINLINE void s2_cp_mrc_fit_carriers(const float *hcr, const float *hci,
-                                                     float turn_r, float turn_i, int dc_fill,
-                                                     float *hr_out, float *hi_out, float *a2_out,
-                                                     s2_cp_mrc_poll_fn poll_cb, void *poll_ctx)
+static S2_DEMOD_NOINLINE int s2_cp_mrc_fit_carriers(const float *hcr, const float *hci,
+                                                    float turn_r, float turn_i, int dc_fill,
+                                                    float *hr_out, float *hi_out, float *a2_out,
+                                                    s2_cp_mrc_poll_fn poll_cb, void *poll_ctx)
 {
     float tr[112], ti[112];
     tr[0] = 1.0f;
@@ -595,7 +597,7 @@ static S2_DEMOD_NOINLINE void s2_cp_mrc_fit_carriers(const float *hcr, const flo
     }
 
     for (int n = 0; n < 112; n++) {
-        if (((n & 15) == 0) && n > 0 && poll_cb) poll_cb(poll_ctx);
+        if (((n & 15) == 0) && n > 0 && poll_cb && poll_cb(poll_ctx)) return 1;
         const int at = (n < 3) ? 0 : ((n > 107) ? 104 : (n - 3));
         const int o  = n - at;
         const float h0r = hr[at + 0], h1r = hr[at + 1], h2r = hr[at + 2], h3r = hr[at + 3];
@@ -623,6 +625,7 @@ static S2_DEMOD_NOINLINE void s2_cp_mrc_fit_carriers(const float *hcr, const flo
             wr = nwr;
         }
     }
+    return 0;
 }
 
 /*
@@ -815,7 +818,7 @@ static S2_DEMOD_NOINLINE void s2_cp_mrc_engine_build_weights(struct s2_cp_mrc_en
         }
         uint32_t pil_cnt = 0u;
         for (uint32_t i = 0u; i < n_slots; i++) {
-            if (((i & 7u) == 0u) && i > 0u && poll_cb) poll_cb(poll_ctx);
+            if (((i & 7u) == 0u) && i > 0u && poll_cb && poll_cb(poll_ctx)) return;
             const uint32_t s = (s0 + i) & (S2_DEMOD_AVG - 1u);
             if (use_good_only && !e->win_good[s]) continue;
             int ph_s = (int)e->win_ph[s];
@@ -856,7 +859,7 @@ static S2_DEMOD_NOINLINE void s2_cp_mrc_engine_build_weights(struct s2_cp_mrc_en
                 }
             }
         }
-        if (poll_cb) poll_cb(poll_ctx);
+        if (poll_cb && poll_cb(poll_ctx)) return;
 
         /* Normalize linear comb averages and apply 0x2b1u LFSR signs once per comb bin.
          * Real HDZero VTXs match 112/112 signs (agree_lin ~0.70..0.99 even at 0 dB/ant), giving zero
@@ -925,7 +928,7 @@ static S2_DEMOD_NOINLINE void s2_cp_mrc_engine_build_weights(struct s2_cp_mrc_en
             float gsgn = (gdot < 0.0f) ? -1.0f : 1.0f;
 
             for (uint32_t a = 0u; a < ants; a++) {
-                if (poll_cb) poll_cb(poll_ctx);
+                if (poll_cb && poll_cb(poll_ctx)) return;
                 float hcr[112], hci[112];
                 for (int n = 0; n < 112; n++) {
                     hcr[n] = e->h2_re[a][n] * gsgn;
@@ -950,13 +953,13 @@ static S2_DEMOD_NOINLINE void s2_cp_mrc_engine_build_weights(struct s2_cp_mrc_en
                 float ti = (am > 0.0f) ? (asi / am) : 0.0f;
 
                 /* 8-tap Wiener comb interpolation (fills n=55 DC hole + receiver DC comb bin) */
-                s2_cp_mrc_fit_carriers(hcr, hci, tr, ti, dc_fill, e->g_re[a], e->g_im[a], e->a2[a],
-                                       poll_cb, poll_ctx);
+                if (s2_cp_mrc_fit_carriers(hcr, hci, tr, ti, dc_fill, e->g_re[a], e->g_im[a], e->a2[a],
+                                           poll_cb, poll_ctx)) return;
                 e->agree[a][0] = 1.0f;
                 e->agree[a][1] = 1.0f;
             }
             e->agree_coh = agree_lin;
-            if (poll_cb) poll_cb(poll_ctx);
+            if (poll_cb && poll_cb(poll_ctx)) return;
 
             float share_num[S2_CP_MRC_MAX_ANTS] = { 0.0f, 0.0f, 0.0f, 0.0f };
             float share_den = 1e-30f;
@@ -981,6 +984,7 @@ static S2_DEMOD_NOINLINE void s2_cp_mrc_engine_build_weights(struct s2_cp_mrc_en
                 }
             }
             for (uint32_t i = 0u; i < n_slots; i++) {
+                if (((i & 7u) == 0u) && i > 0u && poll_cb && poll_cb(poll_ctx)) return;
                 const uint32_t s = (s0 + i) & (S2_DEMOD_AVG - 1u);
                 if (use_good_only && !e->win_good[s]) continue;
                 int ph_s = (int)e->win_ph[s];
@@ -995,27 +999,27 @@ static S2_DEMOD_NOINLINE void s2_cp_mrc_engine_build_weights(struct s2_cp_mrc_en
                 }
             }
             for (uint32_t a = 0u; a < ants; a++) {
-                if (poll_cb) poll_cb(poll_ctx);
+                if (poll_cb && poll_cb(poll_ctx)) return;
                 s2_ofdm_channel_gain_roots_range(e->h2_re[a], e->h2_im[a], e->h2_cnt,
                                                  e->amp[a], e->ur[a], e->ui[a], 0, 112, 0);
                 if (e->slip_mode) {
                     for (int ci = 0; ci < 4; ci++) e->amp[a][k_cp_n[ci]] *= 1.33333333f;
                 }
                 e->amp[a][112] = e->amp[a][111];
-                if (poll_cb) poll_cb(poll_ctx);
+                if (poll_cb && poll_cb(poll_ctx)) return;
                 float tr = 1.0f, ti = 0.0f;
                 s2_cp_mrc_unwrap_viterbi_ant(e->amp[a], e->ur[a], e->ui[a], pil_r[a], pil_i[a],
                                              &e->turn_sure[a], &tr, &ti);
-                if (poll_cb) poll_cb(poll_ctx);
+                if (poll_cb && poll_cb(poll_ctx)) return;
                 float hcr[112], hci[112];
                 for (int n = 0; n < 112; n++) {
                     hcr[n] = e->amp[a][n] * e->ur[a][n];
                     hci[n] = e->amp[a][n] * e->ui[a][n];
                 }
-                s2_cp_mrc_fit_carriers(hcr, hci, tr, ti, dc_fill, e->g_re[a], e->g_im[a], e->a2[a],
-                                       poll_cb, poll_ctx);
+                if (s2_cp_mrc_fit_carriers(hcr, hci, tr, ti, dc_fill, e->g_re[a], e->g_im[a], e->a2[a],
+                                           poll_cb, poll_ctx)) return;
             }
-            if (poll_cb) poll_cb(poll_ctx);
+            if (poll_cb && poll_cb(poll_ctx)) return;
 
             /* 3. Half-band sign safety verification vs strongest chain */
             uint32_t ref_ant = 0u;
@@ -1074,7 +1078,7 @@ static S2_DEMOD_NOINLINE void s2_cp_mrc_engine_build_weights(struct s2_cp_mrc_en
                 e->share[a] = (a < ants && (active_mask & (1u << a))) ? (share_num[a] / share_den) : 0.0f;
             }
         }
-        if (poll_cb) poll_cb(poll_ctx);
+        if (poll_cb && poll_cb(poll_ctx)) return;
     }
 
     /* 5. Compute mean combined channel power & SNR-adaptive MMSE regularization (clamped to [1e-3, 0.0225] * mean_q)
@@ -1104,7 +1108,7 @@ static S2_DEMOD_NOINLINE void s2_cp_mrc_engine_build_weights(struct s2_cp_mrc_en
         const float w0 = e->wn[0], w1 = e->wn[1], w2 = e->wn[2], w3 = e->wn[3];
         const float *a0 = e->a2[0], *a1 = e->a2[1], *a2p = e->a2[2], *a3 = e->a2[3];
         for (int j = 0; j < S2_DEMOD_NB; j++) {
-            if (((j & 255) == 0) && j > 0 && poll_cb) poll_cb(poll_ctx);
+            if (((j & 255) == 0) && j > 0 && poll_cb && poll_cb(poll_ctx)) return;
             float q_sum = a0[j] * w0 + a1[j] * w1 + a2p[j] * w2 + a3[j] * w3 + reg;
             inv_q[j] = 1.0f / q_sum;
         }
@@ -1112,7 +1116,7 @@ static S2_DEMOD_NOINLINE void s2_cp_mrc_engine_build_weights(struct s2_cp_mrc_en
         const float w0 = e->wn[0], w1 = e->wn[1];
         const float *a0 = e->a2[0], *a1 = e->a2[1];
         for (int j = 0; j < S2_DEMOD_NB; j++) {
-            if (((j & 255) == 0) && j > 0 && poll_cb) poll_cb(poll_ctx);
+            if (((j & 255) == 0) && j > 0 && poll_cb && poll_cb(poll_ctx)) return;
             float q_sum = a0[j] * w0 + a1[j] * w1 + reg;
             inv_q[j] = 1.0f / q_sum;
         }
@@ -1120,14 +1124,14 @@ static S2_DEMOD_NOINLINE void s2_cp_mrc_engine_build_weights(struct s2_cp_mrc_en
         const float w0 = e->wn[0];
         const float *a0 = e->a2[0];
         for (int j = 0; j < S2_DEMOD_NB; j++) {
-            if (((j & 255) == 0) && j > 0 && poll_cb) poll_cb(poll_ctx);
+            if (((j & 255) == 0) && j > 0 && poll_cb && poll_cb(poll_ctx)) return;
             inv_q[j] = 1.0f / (a0[j] * w0 + reg);
         }
     }
     for (int j = 433; j <= 435; j++) {
         inv_q[j] = s2_fminf(inv_mean_q, 4.0f * inv_q[j]);
     }
-    if (poll_cb) poll_cb(poll_ctx);
+    if (poll_cb && poll_cb(poll_ctx)) return;
 
     float sn0, cs0, dsn, dcs;
     s2_sincosf_fast(wph * (-443.0f) - g_cur * (-444.0f), &sn0, &cs0);
@@ -1143,7 +1147,7 @@ static S2_DEMOD_NOINLINE void s2_cp_mrc_engine_build_weights(struct s2_cp_mrc_en
         float *cr_a = e->c_re[a], *ci_a = e->c_im[a];
         float cs = cs0, sn = sn0;
         for (int j = 0; j < 444; j++) {
-            if (((j & 255) == 0) && j > 0 && poll_cb) poll_cb(poll_ctx);
+            if (((j & 255) == 0) && j > 0 && poll_cb && poll_cb(poll_ctx)) return;
             float fa = wh0 * inv_q[j];
             float ra = gr[j] * fa;
             float ia = gi[j] * fa;
@@ -1162,9 +1166,9 @@ static S2_DEMOD_NOINLINE void s2_cp_mrc_engine_build_weights(struct s2_cp_mrc_en
             sn = cs * dsn + sn * dcs;
             cs = ncs;
         }
-        if (poll_cb) poll_cb(poll_ctx);
+        if (poll_cb && poll_cb(poll_ctx)) return;
         for (int j = 444; j < S2_DEMOD_NB; j++) {
-            if (((j & 255) == 0) && poll_cb) poll_cb(poll_ctx);
+            if (((j & 255) == 0) && poll_cb && poll_cb(poll_ctx)) return;
             float fa = wh1 * inv_q[j];
             float ra = gr[j] * fa;
             float ia = gi[j] * fa;
@@ -1183,7 +1187,7 @@ static S2_DEMOD_NOINLINE void s2_cp_mrc_engine_build_weights(struct s2_cp_mrc_en
             sn = cs * dsn + sn * dcs;
             cs = ncs;
         }
-        if (poll_cb) poll_cb(poll_ctx);
+        if (poll_cb && poll_cb(poll_ctx)) return;
     }
 
     float sum_mag = 0.0f;
@@ -1201,12 +1205,12 @@ static S2_DEMOD_NOINLINE void s2_cp_mrc_engine_build_weights(struct s2_cp_mrc_en
     const int n_lo = (f0 + S2_DEMOD_NB <= 1024) ? S2_DEMOD_NB : (1024 - f0);
 
     for (uint32_t a = 0u; a < ants; a++) {
-        if (poll_cb) poll_cb(poll_ctx);
+        if (poll_cb && poll_cb(poll_ctx)) return;
         uint32_t *pa = (uint32_t *)(void *)(w_out_base + a * 2048u);
         const float *cr_a = e->c_re[a];
         const float *ci_a = e->c_im[a];
         for (int j = 0; j < n_lo; j++) {
-            if (((j & 127) == 0) && j > 0 && poll_cb) poll_cb(poll_ctx);
+            if (((j & 127) == 0) && j > 0 && poll_cb && poll_cb(poll_ctx)) return;
             float cr = cr_a[j], ci = ci_a[j], ka = sc;
             if (s2_fabsf(cr) > clip_thr || s2_fabsf(ci) > clip_thr) {
                 float m2 = (cr * cr + ci * ci) * sc * sc;
@@ -1216,9 +1220,9 @@ static S2_DEMOD_NOINLINE void s2_cp_mrc_engine_build_weights(struct s2_cp_mrc_en
             uint32_t qi = (uint16_t)s2_clamp_i16((int32_t)(-ci * ka));
             pa[f0 + j] = qr | (qi << 16);
         }
-        if (poll_cb) poll_cb(poll_ctx);
+        if (poll_cb && poll_cb(poll_ctx)) return;
         for (int j = n_lo; j < S2_DEMOD_NB; j++) {
-            if (((j & 127) == 0) && poll_cb) poll_cb(poll_ctx);
+            if (((j & 127) == 0) && poll_cb && poll_cb(poll_ctx)) return;
             float cr = cr_a[j], ci = ci_a[j], ka = sc;
             if (s2_fabsf(cr) > clip_thr || s2_fabsf(ci) > clip_thr) {
                 float m2 = (cr * cr + ci * ci) * sc * sc;

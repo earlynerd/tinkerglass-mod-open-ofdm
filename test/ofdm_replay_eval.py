@@ -389,6 +389,7 @@ class NoSignalScenario:
     min_rt_pct: float = 97.0
     max_proc_us: float = 1450.0
     max_restarts: int = 0
+    max_abs_nco_hz: int = 1000
 
 
 DEFAULT_NOSIG_SUITE = [
@@ -444,7 +445,7 @@ def run_no_signal_scenario(
         out,
     )
     m_telem = re.search(
-        r"\[live-eval\] telem:.*cp=(\d+)us\((\d+)\).*coh=(\d+)/1024.*ovr=(\d+)",
+        r"\[live-eval\] telem:.*cp=(\d+)us\((\d+)\)\s+nco=([+-]?\d+)Hz.*coh=(\d+)/1024.*ovr=(\d+)",
         out,
     )
     m_ovr = re.search(
@@ -469,6 +470,7 @@ def run_no_signal_scenario(
     rt_pct = 100.0 * chunks / max(expected_chunks, 1.0)
     cp_us = int(m_telem.group(1)) if m_telem else 0
     cp_cnt = int(m_telem.group(2)) if m_telem else 0
+    nco_hz = int(m_telem.group(3)) if m_telem else 0
     skips = int(m_ovr.group(1)) if m_ovr else 0
     restarts = int(m_ovr.group(2)) if m_ovr else 0
 
@@ -483,6 +485,7 @@ def run_no_signal_scenario(
         "max_proc_us": max_proc_us,
         "cp_us": cp_us,
         "cp_cnt": cp_cnt,
+        "nco_hz": nco_hz,
         "skips": skips,
         "restarts": restarts,
     }
@@ -497,6 +500,8 @@ def run_no_signal_scenario(
         reasons.append(f"max_proc {max_proc_us} us > {sc.max_proc_us:.0f} us")
     if restarts > sc.max_restarts:
         reasons.append(f"false_restarts={restarts} > {sc.max_restarts}")
+    if abs(nco_hz) > sc.max_abs_nco_hz:
+        reasons.append(f"|nco| {abs(nco_hz)} Hz > {sc.max_abs_nco_hz} Hz (no-signal NCO runaway)")
 
     return (len(reasons) == 0), metrics, "; ".join(reasons)
 
@@ -618,9 +623,9 @@ def main() -> int:
         print(
             f"{'NO-SIGNAL LIVE':<20} {'RES':<4} {'DUR':>6} {'RT%':>6} {'OVR':>4} "
             f"{'RDROP':>5} {'AVG_US':>7} {'DSP_US':>7} {'MAX_US':>7} {'CP_US':>7} "
-            f"{'SKIPS':>5} {'RST':>4}"
+            f"{'NCO_HZ':>7} {'SKIPS':>5} {'RST':>4}"
         )
-        print("-" * 102)
+        print("-" * 110)
         for nsc in nosig_suite:
             ok, m, msg = run_no_signal_scenario(
                 args.serial, view_bin, nsc, args.l1c_lite,
@@ -634,13 +639,13 @@ def main() -> int:
                     f"{m['dur_s']:>5.1f}s {m['rt_pct']:>5.1f}% {m['ap_ovr']:>4d} "
                     f"{m['rdrop']:>5d} {m['ap_avg_us']:>6d}u {m['dsp_avg_us']:>6d}u "
                     f"{m['max_proc_us']:>6d}u {m['cp_us']:>6d}u "
-                    f"{m['skips']:>5d} {m['restarts']:>4d}"
+                    f"{m['nco_hz']:>+6d} {m['skips']:>5d} {m['restarts']:>4d}"
                 )
                 if not ok:
                     print(f"   -> {msg}")
             else:
                 print(f"{nsc.name:<20} FAIL {msg}")
-        print("-" * 102)
+        print("-" * 110)
     if frames_dir is not None:
         for label, item, fname in (
             ("BEST", best_overall, "best.png"),

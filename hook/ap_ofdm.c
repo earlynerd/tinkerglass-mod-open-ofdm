@@ -1240,7 +1240,8 @@ static int32_t s2_demod_drain(volatile struct s2_dsp_rpc_mbox *mb, uint32_t pend
     uint32_t idx_tmp[4];
     int32_t  sl_ret   = 0;
     uint32_t dummy_ap = 0u, dummy_dsp = 0u;
-    int nb_p = s2_demod_ap_process_bank(pend_b, ants, 1, c_tmp, g_tmp, good_tmp,
+    /* Never synchronously wait on CP during drain (avoids 1.8-2.3 ms restart stall that wraps RXDFE ring!) */
+    int nb_p = s2_demod_ap_process_bank(pend_b, ants, 0, c_tmp, g_tmp, good_tmp,
                                         ph_tmp, bp_tmp, idx_tmp, &sl_ret, &dummy_ap);
     if (nb_p) {
         (void)s2_demod_finish_bootstrap_bank(mb, pend_b, ants, c_tmp, good_tmp,
@@ -3225,8 +3226,11 @@ static void handle_usb_cmd(const struct s2_usb_cmd *c)
                         ring_lapped   = 0;
                     }
                 }
-                /* Pilot-driven phase-continuous CEVA-XC DSP NCO runs every chunk (< 1 us, zero SHARERAM reads!) */
-                if (!ring_lapped && g_ofdm_dem.locked && g_ofdm_dem.bad_streak == 0u && g_ofdm_dem.sym_in >= 32u) {
+                /* Pilot-driven phase-continuous CEVA-XC DSP NCO runs every chunk (< 1 us, zero SHARERAM reads!)
+                 * Require >= 4 good symbols in chunk AND valid CP coherence so noise/dropouts never walk NCO away! */
+                if (!ring_lapped && g_ofdm_dem.locked && g_ofdm_dem.bad_streak == 0u &&
+                    good_k >= 4u && g_ofdm_dem.sym_in >= 32u &&
+                    (!do_auto_fe || fe.cp_coh_q10 >= cp_lock_thr)) {
                     float cfo = g_ofdm_dem.cfo_hz;
                     if (s2_fabsf(cfo) >= 8.0f && s2_fabsf(cfo) <= 12000.0f) {
                         /* Damped closed-loop phase-continuous DSP NCO (0.08/chunk, 0 HW resets!) */
@@ -3316,37 +3320,39 @@ static void handle_usb_cmd(const struct s2_usb_cmd *c)
                                         overruns, proc_us, sent_chunks + 1u);
                         int acq_ok = 0;
                         int did_acq = 0;
+                        uint32_t t_acq_done = 0u;
                         if (relock_cd == 0u && (ring_lapped || jump_reanchor || fe.acq_cd == 0u)) {
                             fe.state = 1u;
                             acq_ok   = s2_auto_cp_acquire(&fe, rx_ring_base, ring_mask, fe_base, &rd_samp, wr_s_fe);
+                            t_acq_done = cm7_cycles();
                             fe.acq_cd = 64u; /* retry 2-stage 16-sym CP acquire every 80 ms while searching (~450 us, 0 overruns!) */
                             did_acq  = 1;
                             s2_auto_fe_publish_telem(&fe, overruns, proc_us, sent_chunks + 1u);
                         }
-                        /* Relock demod whenever 16-sym CP acquire locks (even if rd_samp == old_rd, so stuck sh/NCO recovers!) */
+                        /* Relock demod whenever 16-sym CP acquire locks: always re-detect integer shift `sh`
+                         * cleanly (stale pre-drop/drifted `sh` must never stick) and preserve mod-1056 boundary! */
                         if (acq_ok && fe.cp_coh_q10 >= cp_acq_thr && relock_cd == 0u) {
-                            if (no_good_chunks >= max_no_good) {
-                                /* Force fresh 4-sym detect_shift after prolonged zero-good unlock */
-                                s2_demod_restart(mb, cur_b ^ 1u, ants, 0);
-                                kp.verified = 0u;
-                                kp.pending  = 0u;
-                            } else {
-                                (void)s2_stream_restart(mb, cur_b ^ 1u, ants, &kp, &fe);
-                            }
+                            s2_demod_restart(mb, cur_b ^ 1u, ants, 0);
+                            kp.verified     = 0u;
+                            kp.pending      = 0u;
                             ck_restarted    = 1;
                             g_dsp_nco_phase = 0u;
                             s2_dsp_nco_set_hz_q4((fe.nco_init_hz - fe.nco_hz) << 4);
                             s2_demod_bank_clear(0u);
                             s2_demod_bank_clear(1u);
                             g_ofdm_dem.need_lock_flag = 1u;
+                            int boundary_lost = 0;
                             {
+                                uint32_t dt_us = (cm7_cycles() - t_acq_done) / 416u;
                                 uint32_t wp = s2_rxdfe_write_ptr();
                                 if (wp >= rx_ring_base && wp < rx_ring_base + rx_ring_len) {
                                     uint32_t ws  = ((wp - rx_ring_base) >> 3) & ring_mask;
                                     uint32_t lag = (ws - rd_samp) & ring_mask;
-                                    if (lag >= ring_samps - 2048u) {
+                                    if (dt_us >= 2000u || lag >= ring_samps - 1024u) {
+                                        /* Extreme stall wrapped RXDFE ring: snap safely and retry acquire immediately */
                                         rd_samp = ((ws - 2u * stride) & ring_mask) & ~3u;
                                         g_dsp_nco_phase = 0u;
+                                        boundary_lost = 1;
                                     } else if (lag > 3u * stride) {
                                         uint32_t adv = ((lag - 2u * stride) / stride) * stride;
                                         rd_samp = (rd_samp + adv) & ring_mask;
@@ -3355,8 +3361,9 @@ static void handle_usb_cmd(const struct s2_usb_cmd *c)
                                 }
                             }
                             last_bank_cyc  = cm7_cycles();
-                            relock_cd      = 200u; /* >= 250 ms between full relocks */
-                            low_cp_chunks  = 0u;
+                            relock_cd      = boundary_lost ? 0u : 120u; /* >= 150 ms between clean full relocks */
+                            if (boundary_lost) fe.acq_cd = 0u;
+                            low_cp_chunks  = boundary_lost ? 400u : 0u;
                             no_good_chunks = 0u;
                             cp_anchor_pend = 0;
                             cp_anchor_cd   = 0u;

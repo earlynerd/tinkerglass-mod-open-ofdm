@@ -701,12 +701,13 @@ static void cp_mrc_snapshot_build_args(uint32_t flags)
     }
 }
 
-/* Cooperative fast-path ingest: safe to call both from main() and mid-build poll_cb! */
-static void cp_mrc_poll_ingest(void *ctx)
+/* Cooperative fast-path ingest: safe to call both from main() and mid-build poll_cb!
+ * Returns non-zero if a RESET/SHIFT_REF/FLUSH_RING aborted the active build so CP exits in <30 us. */
+static int cp_mrc_poll_ingest(void *ctx)
 {
     (void)ctx;
     uint32_t seq = g_mrc_ctrl.req_seq;
-    if (seq == g_mrc_last_seq) return;
+    if (seq == g_mrc_last_seq) return (int)g_mrc_abort_build;
     cm7_dsb();
     g_mrc_last_seq = seq;
 
@@ -765,11 +766,12 @@ static void cp_mrc_poll_ingest(void *ctx)
         g_mrc_ctrl.ack_seq = seq;
     }
     cm7_dsb();
+    return (int)g_mrc_abort_build;
 }
 
 static void cp_mrc_service(void)
 {
-    cp_mrc_poll_ingest((void *)0);
+    (void)cp_mrc_poll_ingest((void *)0);
     while (g_mrc_pending_build) {
         int      rebake    = (int)g_mrc_pending_rebake;
         uint32_t clip_mask = g_mrc_pb_clip_mask;
@@ -817,14 +819,14 @@ static void cp_mrc_service(void)
 
         if (!g_mrc_abort_build) {
             cm7_dcache_clean_range(w_addr, w_bytes);
-            cp_mrc_poll_ingest((void *)0);
+            if (cp_mrc_poll_ingest((void *)0)) continue;
             uint32_t cyc = cm7_cycles() - t0;
             uint32_t new_gen = g_mrc_ctrl.w_gen + 1u;
 
             if (!rebake && (new_gen <= 2u || (new_gen & 3u) == 1u)) {
                 s2_cp_mrc_write_csi_snap(&g_csi_snap, &g_mrc_eng, new_gen, sym_idx,
                                          freq_khz, nco_hz, clip_mask, gain_db, noise, rms);
-                cp_mrc_poll_ingest((void *)0);
+                if (cp_mrc_poll_ingest((void *)0)) continue;
             }
 
             g_mrc_ctrl.w_slot         = next_slot;

@@ -1180,7 +1180,7 @@ static int s2_auto_cp_acquire(struct s2_auto_fe *fe, uint32_t ring_base,
             wr_samp = ((wr_now - ring_base) >> 3) & ring_mask;
         }
         uint32_t lag = (wr_samp - locked) & ring_mask;
-        if (lag > 4u * S2_OFDM_TSYM && lag < (ring_mask >> 1)) {
+        if (lag > 4u * S2_OFDM_TSYM && lag < (ring_mask + 1u) - 2048u) {
             uint32_t skip_syms = (lag - 2u * S2_OFDM_TSYM) / S2_OFDM_TSYM;
             locked = (locked + skip_syms * S2_OFDM_TSYM) & ring_mask;
         }
