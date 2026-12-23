@@ -3,12 +3,16 @@
 #define S2_CUSTOM_HARDFAULT 1
 #include "s2/s2_crt0.h"
 #include "s2/s2_cm7.h"
+#include "s2/s2_build_info.h"
 #include "s2/s2_l1c_amt.h"
 #include "s2/s2_l1c_amt_lite.h"
 #include "l1c/rfic.h"
 #include "l1c/rxdfe.h"
 #include "l1c/rfic.c"
 #include "l1c/rxdfe.c"
+
+__attribute__((used))
+static const char g_l1c_build_tag[] = "S2BUILD:" S2_BUILD_ID;
 
 #define BAND4_LO_MIN_KHZ 5469500u
 #define BAND4_LO_MAX_KHZ 5970500u

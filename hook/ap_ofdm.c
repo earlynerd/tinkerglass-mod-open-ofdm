@@ -26,6 +26,10 @@
 #include "s2/s2_cp_mrc.h"
 #include "s2/s2_restart.h"
 #include "s2/s2_track_guard.h"
+#include "s2/s2_build_info.h"
+
+__attribute__((used))
+static const char g_ap_build_tag[] = "S2BUILD:" S2_BUILD_ID;
 
 static struct s2_dwc3_dev g_usb;
 static uint32_t           g_cp_seq;
@@ -2973,7 +2977,7 @@ static void handle_usb_cmd(const struct s2_usb_cmd *c)
         g_ofdm_dem.need_lock_flag = 1u;
         struct s2_catchup     cu = { catchup, 1u };
         struct s2_keep        kp = { keepsh, 0u, 0u, 0 };
-        struct s2_track_guard tg = { 0u, 0u, 0u };
+        struct s2_track_guard tg = { 0u, 0u, 0u, 0u, 0u };
         {
             uint32_t wp = s2_rxdfe_write_ptr();
             if (wp >= rx_ring_base && wp < rx_ring_base + rx_ring_len) {
@@ -2992,7 +2996,11 @@ static void handle_usb_cmd(const struct s2_usb_cmd *c)
 
         uint32_t cur_b        = 0u;
         uint32_t sent_chunks  = 0u;
+        uint32_t usb_drops    = 0u;
         uint32_t overruns     = 0u;
+        uint32_t dma_slot     = 3u; /* 0..2 while DWC3 TX DMA owns tx_buf[dma_slot], 3=idle */
+        uint32_t prev_slot    = 3u; /* completed chunk k-1 slot awaiting USB TX at b==1 */
+        uint32_t cur_slot     = 0u; /* active chunk k slot */
         uint32_t max_proc_us  = 0u;
         uint32_t total_us     = 0u;
         uint32_t rem_cyc      = 0u;
@@ -3020,6 +3028,7 @@ static void handle_usb_cmd(const struct s2_usb_cmd *c)
         fr[7] = 0u;          /* total_pi_slips */
         fr[8] = 0u;          /* total_skip_ahead */
         fr[9] = 0u;          /* total_restarts */
+        fr[10] = 0u;         /* total_usb_drops */
         uint32_t gj_stream0   = g_dem_g_jumped_cnt;
         uint32_t pi_slip_cnt  = 0u;
         uint32_t skip_ah_cnt  = 0u;
@@ -3027,7 +3036,17 @@ static void handle_usb_cmd(const struct s2_usb_cmd *c)
         uint32_t chunks_done  = 0u;
 
         for (uint32_t k = 0u; k < num_chunks; k++) {
-            uint32_t tx_addr          = tx_buf[k % 3u];
+            (void)s2_dwc3_poll(&g_usb);
+            if (!g_usb.ep1_in_busy) dma_slot = 3u;
+            /* Always pick a tx_buf slot not currently owned by USB DMA or pending prev_slot. */
+            cur_slot = 0u;
+            for (uint32_t s = 0u; s < 3u; s++) {
+                if (s != prev_slot && s != dma_slot) {
+                    cur_slot = s;
+                    break;
+                }
+            }
+            uint32_t tx_addr          = tx_buf[cur_slot];
             uint32_t chunk_start_samp = rd_samp;
             uint32_t dsp_cyc          = 0u;
             uint32_t ap_cyc           = 0u;
@@ -3168,22 +3187,32 @@ static void handle_usb_cmd(const struct s2_usb_cmd *c)
                 }
 
                 /* At b == 1 of chunk k >= 1, DSP just finished the final ROT_SLICE (b=7) of chunk k-1
-                 * directly into tx_buf[(k-1)%3] -> kick async USB 3.0 TX with ZERO flush stall! */
-                if (k >= 1u && b == 1u) {
-                    uint32_t u_spins = 40000000u;
-                    while (g_usb.ep1_in_busy && g_usb.configured && --u_spins) {
+                 * directly into tx_buf[prev_slot] -> kick async USB 3.0 TX with bounded wait so a
+                 * host scheduling / SD-card stall never freezes AP, wraps RXDFE, or drops PHY lock! */
+                if (k >= 1u && b == 1u && prev_slot < 3u) {
+                    uint32_t t_u0 = cm7_cycles();
+                    while (g_usb.ep1_in_busy && g_usb.configured &&
+                           (uint32_t)(cm7_cycles() - t_u0) < 250u * 416u) {
                         (void)s2_dwc3_poll(&g_usb);
                     }
-                    if (g_usb.ep1_in_busy || !g_usb.configured) {
+                    if (!g_usb.configured) {
                         stream_err = -2;
                         break;
                     }
-                    cm7_dsb();
-                    if (s2_dwc3_bulk_tx_start(&g_usb, tx_buf[(k - 1u) % 3u], tx_chunk_sz) != 0) {
-                        stream_err = -1;
-                        break;
+                    if (!g_usb.ep1_in_busy) {
+                        dma_slot = 3u;
+                        cm7_dsb();
+                        if (s2_dwc3_bulk_tx_start(&g_usb, tx_buf[prev_slot], tx_chunk_sz) != 0) {
+                            stream_err = -1;
+                            break;
+                        }
+                        dma_slot = prev_slot;
+                        sent_chunks++;
+                    } else {
+                        /* Host USB IN stalled >250 us: drop this chunk and keep demodulator locked! */
+                        usb_drops++;
+                        g_dem_skip_note |= S2_OFDM_SYM_FLAG_SKIP;
                     }
-                    sent_chunks++;
                 }
 
                 cur_b ^= 1u;
@@ -3469,12 +3498,14 @@ static void handle_usb_cmd(const struct s2_usb_cmd *c)
             fr[7] = pi_slip_cnt;
             fr[8] = skip_ah_cnt;
             fr[9] = restart_cnt;
+            fr[10] = usb_drops;
+            prev_slot = cur_slot;
             chunks_done = k + 1u;
             if (agc.stop_req) break;
         }
 
         /* Drain the single final chunk (chunks_done - 1) ONCE at end of stream */
-        if (stream_err == 0 && chunks_done > 0u) {
+        if (stream_err == 0 && chunks_done > 0u && prev_slot < 3u) {
             uint32_t last_b = cur_b ^ 1u;
             int32_t slip_last = 0;
             uint32_t dummy_ap = 0u, dummy_dsp = 0u;
@@ -3500,7 +3531,7 @@ static void handle_usb_cmd(const struct s2_usb_cmd *c)
                     stream_err = -2;
                 } else {
                     cm7_dsb();
-                    if (s2_dwc3_bulk_tx_start(&g_usb, tx_buf[(chunks_done - 1u) % 3u], tx_chunk_sz) != 0) {
+                    if (s2_dwc3_bulk_tx_start(&g_usb, tx_buf[prev_slot], tx_chunk_sz) != 0) {
                         stream_err = -1;
                     } else {
                         sent_chunks++;
@@ -3592,6 +3623,20 @@ int main(void)
     cm7_dwt_init();
 
     s2_uart_puts("\n=== tinkerglass-mod-open-ofdm ap_usb (standalone USB 3.0 DWC3 SDR) ===\n");
+    s2_uart_puts("[ap_usb] ");
+    s2_uart_puts(g_ap_build_tag);
+    s2_uart_puts("\n");
+
+    /* Publish build/fork stamp into SHARERAM (0x733f0180, 128 B) for host discovery on connect */
+    {
+        volatile uint8_t *dst = (volatile uint8_t *)(uintptr_t)S2_BUILD_INFO_ADDR;
+        uint32_t i = 0u;
+        for (; i + 1u < S2_BUILD_INFO_LEN && g_ap_build_tag[i] != '\0'; i++) {
+            dst[i] = (uint8_t)g_ap_build_tag[i];
+        }
+        for (; i < S2_BUILD_INFO_LEN; i++) dst[i] = 0u;
+        cm7_dsb();
+    }
 
     /* Auto-kick standalone CP if a valid Cortex-M7 vector table is staged at 0x70000000 */
     uint32_t cp_sp = S2_REG32(S2_CP_ITCM_GLOBAL);

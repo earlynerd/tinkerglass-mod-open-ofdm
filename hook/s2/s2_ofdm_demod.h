@@ -324,6 +324,7 @@ struct s2_ofdm_demod {
     float    last_g;
     float    g_filt;                    /* smoothed timing slope (rad/bin) for low-SNR dg & good=0 hold */
     uint32_t g_filt_valid;
+    uint32_t g_jump_cnt;                /* consecutive large |g_raw - g_filt| spikes (snap only on >=2) */
     float    cfo_hz;
     float    timing_err_samps;
     float    drift;
@@ -440,6 +441,7 @@ static inline void s2_ofdm_demod_relock(struct s2_ofdm_demod *d)
     d->last_g         = 0.0f;
     d->g_filt         = 0.0f;
     d->g_filt_valid   = 0u;
+    d->g_jump_cnt     = 0u;
     d->sym_t_acc      = 0.0f;
     d->drift          = 0.0f;
     d->cfo_hz          = 0.0f;
@@ -781,18 +783,18 @@ static S2_DEMOD_NOINLINE void s2_ofdm_demod_pre_mrc(struct s2_ofdm_demod *d,
         if (d->sym_in == 0u || !was_good) {
             d->sym_t_acc = delta;
         } else {
-            d->sym_t_acc += (delta - d->sym_t_acc) * 0.125f;
+            d->sym_t_acc += (delta - d->sym_t_acc) * 0.0625f;
         }
         if (d->drift > 0.0f) {
             d->drift -= 1.0f;
-        } else if (was_good && d->sym_t_acc >= 1.15f) {
+        } else if (was_good && d->sym_t_acc >= 1.35f) {
             slip_req      = -2;
             d->sym_t_acc -= 2.0f;
-            d->drift      = 32.0f;
-        } else if (was_good && d->sym_t_acc <= -1.15f) {
+            d->drift      = 64.0f;
+        } else if (was_good && d->sym_t_acc <= -1.35f) {
             slip_req      = +2;
             d->sym_t_acc += 2.0f;
-            d->drift      = 32.0f;
+            d->drift      = 64.0f;
         }
         if (d->sym_in > 0u && was_good) {
             float nom_step = 6.283185307f * (float)(1 + sh) * (1056.0f / 1024.0f);
@@ -857,11 +859,30 @@ static S2_DEMOD_NOINLINE void s2_ofdm_demod_pre_mrc(struct s2_ofdm_demod *d,
     int ask = (d->sym_in < 32u || (d->sym_in & 31u) == 0u);
     float bpwr_est = 0.0f;
     if (ask) {
+        /* Exclude m == 13 (contains empty DC-hole bin n=55, K=-4) and any comb group hitting receiver DC
+         * across all 4 phases equally so residual DC spurs never bias the 4-symbol comb phase vote. */
+        uint32_t vote_mask = 0x0fffffffu & ~(1u << 13);
+        uint32_t vote_cnt  = 27u;
+        if (d->dc_skip) {
+            for (int m = 0; m < 28; m++) {
+                if (!(vote_mask & (1u << (uint32_t)m))) continue;
+                for (int b = 0; b < 4; b++) {
+                    int k = -444 + (b + 4 * m) * 8;
+                    int f = (k + 1 + sh) & 1023;
+                    if (s2_demod_dc_near(d, f)) {
+                        vote_mask &= ~(1u << (uint32_t)m);
+                        vote_cnt--;
+                        break;
+                    }
+                }
+            }
+        }
         int meas = 0;
         float best_sum = -1.0f;
         for (int b = 0; b < 4; b++) {
             float bsum = 0.0f;
             for (int m = 0; m < 28; m++) {
+                if (!(vote_mask & (1u << (uint32_t)m))) continue;
                 int k = -444 + (b + 4 * m) * 8;
                 int f = (k + 1 + sh) & 1023;
                 float r0 = (float)y0[2 * f] * kS, i0 = (float)y0[2 * f + 1] * kS;
@@ -875,7 +896,7 @@ static S2_DEMOD_NOINLINE void s2_ofdm_demod_pre_mrc(struct s2_ofdm_demod *d,
             }
             if (bsum > best_sum) { best_sum = bsum; meas = b; }
         }
-        bpwr_est *= (889.0f / 112.0f);
+        bpwr_est *= (vote_cnt > 0u) ? (889.0f / (float)(4u * vote_cnt)) : (889.0f / 112.0f);
         if (good) {
             int off = (int)(((uint32_t)meas + d->sym_in) & 3u);
             for (int o = 0; o < 4; o++) {
@@ -1863,6 +1884,7 @@ static S2_DEMOD_NOINLINE void s2_ofdm_demod_pre_mrc_gathered_n(struct s2_ofdm_de
         d->last_g         = 0.0f;
         d->g_filt         = 0.0f;
         d->g_filt_valid   = 0u;
+        d->g_jump_cnt     = 0u;
         d->reseed_pending = 0u;
         d->just_reseeded  = 0u;
         d->cand_state     = 0u;
@@ -2038,34 +2060,52 @@ static S2_DEMOD_NOINLINE void s2_ofdm_demod_pre_mrc_gathered_n(struct s2_ofdm_de
     if (d->bad_streak == lost_thr) { d->lost_ref = 1u; }
     if (good) {
         d->last_g = g_raw;
-        if (!d->g_filt_valid || !was_good || s2_fabsf(g_raw - d->g_filt) > 0.0025f) {
+        if (!d->g_filt_valid || !was_good) {
             d->g_filt       = g_raw;
             d->g_filt_valid = 1u;
+            d->g_jump_cnt   = 0u;
         } else {
-            d->g_filt += (g_raw - d->g_filt) * (1.0f / 8.0f);
+            float dg_raw = g_raw - d->g_filt;
+            if (s2_fabsf(dg_raw) > 0.0025f) {
+                /* Guard against single-symbol multipath/noise slope spikes (>0.41 samp = >64 deg at band edge):
+                 * only snap g_filt if confirmed on 2 consecutive symbols; clamp single outliers gently! */
+                d->g_jump_cnt++;
+                if (d->g_jump_cnt >= 2u) {
+                    d->g_filt     = g_raw;
+                    d->g_jump_cnt = 0u;
+                } else {
+                    d->g_filt += (dg_raw > 0.0f) ? 0.0005f : -0.0005f;
+                }
+            } else {
+                d->g_jump_cnt = 0u;
+                d->g_filt += dg_raw * (1.0f / 8.0f);
+            }
         }
         g = d->g_filt;
-        float delta = g_raw * (1024.0f / 6.283185307f);
+        float delta_raw = g_raw * (1024.0f / 6.283185307f);
+        float delta     = g * (1024.0f / 6.283185307f);
         d->timing_err_samps = delta;
         /* Stage D0.4 MOVE_MAX = 6.0 gap guard: large post-gap jump triggers immediate CP re-anchor */
-        if (s2_fabsf(delta) > S2_DEMOD_MOVE_MAX) {
+        if (s2_fabsf(delta_raw) > S2_DEMOD_MOVE_MAX && s2_fabsf(delta) > S2_DEMOD_MOVE_MAX * 0.5f) {
             d->timing_jump_req = 1u;
         } else {
+            /* Hysteretic +-2 sample tracker: slip at +-1.35 (-> -+0.65, 0.70-sample hysteresis),
+             * 16-sym EMA + 64-sym (2.5 ms) cooldown eliminates outdoor multipath +-2 ping-pong! */
             if (d->sym_in == 0u || !was_good) {
                 d->sym_t_acc = delta;
             } else {
-                d->sym_t_acc += (delta - d->sym_t_acc) * 0.125f;
+                d->sym_t_acc += (delta - d->sym_t_acc) * 0.0625f;
             }
             if (d->drift > 0.0f) {
                 d->drift -= 1.0f;
-            } else if (was_good && d->sym_t_acc >= 1.15f) {
+            } else if (was_good && d->sym_t_acc >= 1.35f) {
                 slip_req      = -2;
                 d->sym_t_acc -= 2.0f;
-                d->drift      = 32.0f;
-            } else if (was_good && d->sym_t_acc <= -1.15f) {
+                d->drift      = 64.0f;
+            } else if (was_good && d->sym_t_acc <= -1.35f) {
                 slip_req      = +2;
                 d->sym_t_acc += 2.0f;
-                d->drift      = 32.0f;
+                d->drift      = 64.0f;
             }
         }
         if (d->sym_in > 0u && was_good) {
@@ -2157,6 +2197,24 @@ static S2_DEMOD_NOINLINE void s2_ofdm_demod_pre_mrc_gathered_n(struct s2_ofdm_de
     /* 3. Scattered-pilot comb phase detector (when gathered_full) + band power via 1-cycle SMUAD */
     float bpwr_est = 0.0f;
     if (gathered_full) {
+        /* Exclude m == 13 (contains empty DC-hole bin n=55, K=-4, phase 3) and any comb group hitting
+         * receiver DC across all 4 phases equally so residual DC spurs never flip comb phase ("confetti")! */
+        uint32_t vote_mask = 0x0fffffffu & ~(1u << 13);
+        uint32_t vote_cnt  = 27u;
+        if (d->dc_skip) {
+            for (int m = 0; m < 28; m++) {
+                if (!(vote_mask & (1u << (uint32_t)m))) continue;
+                for (int b = 0; b < 4; b++) {
+                    int k = -444 + (b + 4 * m) * 8;
+                    int f = (k + 1 + sh) & 1023;
+                    if (s2_demod_dc_near(d, f)) {
+                        vote_mask &= ~(1u << (uint32_t)m);
+                        vote_cnt--;
+                        break;
+                    }
+                }
+            }
+        }
         float bsum[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
         for (int a = 0; a < na; a++) {
             if (!(act_mask & (1u << (uint32_t)a))) continue;
@@ -2166,6 +2224,7 @@ static S2_DEMOD_NOINLINE void s2_ofdm_demod_pre_mrc_gathered_n(struct s2_ofdm_de
 #pragma clang loop unroll(disable)
 #endif
             for (int m = 0; m < 28; m++) {
+                if (!(vote_mask & (1u << (uint32_t)m))) continue;
                 int gi = 35 + (m << 2);
                 uint32_t w0 = gw[gi + 0], w1 = gw[gi + 1], w2 = gw[gi + 2], w3 = gw[gi + 3];
                 uint32_t p0 = (uint32_t)s2_smuad(w0, w0);
@@ -2187,7 +2246,8 @@ static S2_DEMOD_NOINLINE void s2_ofdm_demod_pre_mrc_gathered_n(struct s2_ofdm_de
             if (bsum[b] > bsum[meas]) meas = b;
         }
         /* Update slow raw band-power scale reference (used by prep_slice_dg with full-band z_post) */
-        bpwr_est = (bsum[0] + bsum[1] + bsum[2] + bsum[3]) * (889.0f / 112.0f);
+        const float bpwr_sc = (vote_cnt > 0u) ? (889.0f / (float)(4u * vote_cnt)) : (889.0f / 112.0f);
+        bpwr_est = (bsum[0] + bsum[1] + bsum[2] + bsum[3]) * bpwr_sc;
         d->bpwr_ref = (d->bpwr_ref > 0.0f) ? (d->bpwr_ref + 0.125f * (bpwr_est - d->bpwr_ref)) : bpwr_est;
         if (good) {
             int off = (int)(((uint32_t)meas + d->sym_in) & 3u);

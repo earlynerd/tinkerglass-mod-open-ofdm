@@ -49,6 +49,9 @@ static void rf_gpio_set(uint32_t pin, int high)
 /* Cold-boot RFIC power rails and hardware reset pulse (stock L1C 0x7303763c / 0x7301a1ac). */
 static void rfic_hw_power_reset(void)
 {
+    /* Route physical RF GPIO pads to the 0x5200c8xx RF GPIO controller (live-verified: +15 dB RX
+     * sensitivity jump once the external 5.8 GHz FEM RX LNAs actually receive Bank 1/2 drives!). */
+    S2_REG32(0x400050d0u) = 0x00010060u;
     S2_REG32(0x520000f8u) = 0u;
     S2_REG32(0x5200cc18u) = 0u;
     S2_REG32(0x5200cc38u) = 0u;
@@ -639,6 +642,7 @@ enum s2_amt_lite_status s2_amt_lite_rf_start(const volatile struct s2_amt_lite_t
     if (mask & 0x08u) fem_rx_b1 |= 0x40u;
     if (mask & 0x03u) fem_rx_b2 |= 0x02u;
     if (mask & 0x0cu) fem_rx_b2 |= 0x01u;
+    S2_REG32(0x400050d0u) = 0x00010060u; /* ensure RF GPIO IOMUX connects physical FEM pads */
     S2_REG32(0x5200c868u) = 0u;
     S2_REG32(0x5200c86cu) = 0u;
     S2_REG32(0x5200c870u) = 0u;

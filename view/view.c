@@ -55,6 +55,11 @@
 #include "settings.h"
 #include "upscale.h"
 #include "../hook/dsp_offload.h"
+#include "../hook/s2/s2_build_info.h"
+
+#ifndef OPEN_OFDM_BUILD_ID
+#define OPEN_OFDM_BUILD_ID S2_BUILD_ID
+#endif
 
 #define S2_RATE_WIDE   27000000u
 #define S2_RATE_NARROW 17000000u
@@ -1711,6 +1716,7 @@ out:
 int main(int argc, char **argv) {
     signal(SIGINT, on_sig);
     signal(SIGTERM, on_sig);
+    fprintf(stderr, "open_ofdm: build %s\n", OPEN_OFDM_BUILD_ID);
     ofdm_blocks_init();
 
     const char *ap_path   = TG_PATH_CURRENT "/mods/open_ofdm/assets/ap_ofdm.bin";

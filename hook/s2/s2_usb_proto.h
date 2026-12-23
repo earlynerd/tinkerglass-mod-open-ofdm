@@ -74,6 +74,8 @@
 
 #define S2_OFDM_TELEM_ADDR            0x733f0100u
 #define S2_OFDM_TELEM_MAGIC           0x5332544du /* "S2TM" */
+#define S2_BUILD_INFO_ADDR            0x733f0180u /* 128 B NUL-terminated "S2BUILD:..." tag written by ap_ofdm */
+#define S2_BUILD_INFO_LEN             128u
 
 struct s2_ofdm_telem {
     uint32_t magic;         /* +0x00: "S2TM" */

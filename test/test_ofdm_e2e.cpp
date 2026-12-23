@@ -29,6 +29,7 @@ extern "C" {
 }
 #include "../hook/s2/s2_ofdm_demod.h"
 #include "../hook/s2/s2_cp_mrc.h"
+#include "../hook/s2/s2_track_guard.h"
 
 #ifndef M_PI
 #define M_PI 3.14159265358979323846
@@ -1806,10 +1807,113 @@ static int run_osd_hamming_sync_test(const char *label) {
     return pass ? 0 : 1;
 }
 
+/* Regression test for dangyfpv log findings:
+ *  (a) Comb-phase vote excludes empty DC-hole m=13 (n=55, K=-4) and DC-near bins (zero confetti!)
+ *  (b) Single-symbol >0.41-sample timing slope spike is clamped (needs 2 consecutive syms to snap)
+ *  (c) +-1.20 sample timing oscillation stays inside +-1.35 hysteresis (zero +-2 ping-pong!)
+ *  (d) s2_track_guard drops REFRESH on sustained overruns AND restores it after 8 clean windows */
+static int run_comb_vote_timing_and_guard_test(const char *label) {
+    /* (a) Comb-phase vote immunity to huge spur at n=55 (m=13, ph=3) AND at dc_q8 (m=12, ph=1) */
+    struct s2_ofdm_demod d;
+    s2_ofdm_demod_init(&d, 4);
+    d.sh      = 0;
+    d.locked  = 1;
+    d.dc_skip = 1u;
+    /* Place receiver DC right on comb bin m=12, b=1 -> k = -444 + (1+48)*8 = -52, f = -51 & 1023 = 973 */
+    d.dc_q8   = 973 << 8;
+
+    int16_t gbuf[4][S2_OFDM_GATHER_PRE_FULL_N * 2];
+    const int16_t *gptrs[4] = { gbuf[0], gbuf[1], gbuf[2], gbuf[3] };
+    auto fill_sym = [&](uint8_t true_ph, float slope_rad, bool inject_spurs) {
+        std::memset(gbuf, 0, sizeof gbuf);
+        const float wph = -0.04908738521234052f;
+        for (int a = 0; a < 4; a++) {
+            for (int i = 0; i < 24; i++) {
+                float k   = float(k_s2_ofdm_pilots[i]);
+                float ang = slope_rad * k - wph * (k + 1.0f);
+                gbuf[a][2 * i + 0] = int16_t(std::lrintf(8000.0f * std::cos(ang)));
+                gbuf[a][2 * i + 1] = int16_t(std::lrintf(8000.0f * std::sin(ang)));
+            }
+            for (int m = 0; m < 28; m++) {
+                for (int b = 0; b < 4; b++) {
+                    int gi = 35 + (m << 2) + b;
+                    int16_t amp = (b == int(true_ph)) ? 2400 : 1200;
+                    gbuf[a][2 * gi + 0] = amp;
+                    gbuf[a][2 * gi + 1] = 0;
+                }
+            }
+            if (inject_spurs) {
+                /* Massive spur on n=55 (m=13, phase 3) + massive spur on m=12, phase 1 (dc_q8) */
+                int gi_hole = 35 + (13 << 2) + 3;
+                int gi_dc   = 35 + (12 << 2) + 1;
+                gbuf[a][2 * gi_hole + 0] = 30000;
+                gbuf[a][2 * gi_dc + 0]   = 30000;
+            }
+        }
+    };
+
+    int ph_wrong = 0;
+    for (uint32_t s = 0; s < 32; s++) {
+        uint8_t expect_ph = uint8_t((4u - (s & 3u)) & 3u); /* constant off = (ph + s) & 3 == 0 */
+        fill_sym(expect_ph, 0.0f, true);
+        float c = 0.0f, g = 0.0f, bp = 0.0f;
+        int good = 0, need_w = 0, slip = 0;
+        uint8_t ph = 0u;
+        uint32_t idx = 0u;
+        s2_ofdm_demod_pre_mrc_gathered_n(&d, gptrs, 1, expect_ph, 1,
+                                         &c, &g, &good, &ph, &bp, &need_w, &slip, &idx);
+        if (s >= 4u && ph != expect_ph) ph_wrong++;
+    }
+
+    /* (b) Single-symbol outlier spike (>0.41 samp = 0.0050 rad/bin) must NOT snap g_filt! */
+    float g_before = d.g_filt;
+    fill_sym(uint8_t((4u - (d.sym_in & 3u)) & 3u), 0.0050f, false);
+    float c1 = 0.0f, g1 = 0.0f, bp1 = 0.0f;
+    int good1 = 0, nw1 = 0, sl1 = 0;
+    uint8_t ph1 = 0u; uint32_t idx1 = 0u;
+    s2_ofdm_demod_pre_mrc_gathered_n(&d, gptrs, 1, 0u, 1, &c1, &g1, &good1, &ph1, &bp1, &nw1, &sl1, &idx1);
+    const bool outlier_clamped = (std::fabs(g1 - g_before) <= 0.0006f);
+
+    /* (c) Oscillating +-1.20 samples (below +-1.35 trigger) must produce ZERO timing slips! */
+    int pingpong_slips = 0;
+    for (int s = 0; s < 64; s++) {
+        float target_samp = ((s / 8) & 1) ? 1.20f : -1.20f;
+        float slope = target_samp * (6.283185307f / 1024.0f);
+        fill_sym(uint8_t((4u - (d.sym_in & 3u)) & 3u), slope, false);
+        float c = 0.0f, g = 0.0f, bp = 0.0f;
+        int good = 0, nw = 0, sl = 0;
+        uint8_t ph = 0u; uint32_t idx = 0u;
+        s2_ofdm_demod_pre_mrc_gathered_n(&d, gptrs, 1, 0u, 1, &c, &g, &good, &ph, &bp, &nw, &sl, &idx);
+        if (sl != 0) pingpong_slips++;
+    }
+
+    /* (d) s2_track_guard drops REFRESH on 2 bad windows and restores after 8 clean windows */
+    struct s2_track_guard tg = { 0u, 0u, 0u, 0u, 0u };
+    uint32_t trk = 15u;
+    uint32_t ovr = 0u;
+    ovr = 5u; trk = s2_track_guard(&tg, 256u, ovr, trk); /* window 1 bad -> prev_bad=1, still 15 */
+    const bool still_15 = (trk == 15u);
+    ovr = 10u; trk = s2_track_guard(&tg, 300u, ovr, trk); /* window 2 bad -> drops to 12 (bits 0..1 cleared) */
+    const bool dropped = ((trk & S2_DEMOD_TRACK_REFRESH) == 0u);
+    /* Advance 9 clean windows (0 new overruns) -> must restore to 15! */
+    for (uint32_t w = 2u; w <= 10u; w++) {
+        trk = s2_track_guard(&tg, w * 256u, ovr, trk);
+    }
+    const bool restored = (trk == 15u);
+
+    const bool pass = (ph_wrong == 0) && outlier_clamped && (pingpong_slips == 0) &&
+                      still_15 && dropped && restored;
+    std::printf("[%s] ph_wrong=%d clamp=%d(dg=%.4f) pp_slips=%d guard=%d/%d/%d %s\n",
+                label, ph_wrong, int(outlier_clamped), double(g1 - g_before),
+                pingpong_slips, int(still_15), int(dropped), int(restored), pass ? "ok" : "FAIL");
+    return pass ? 0 : 1;
+}
+
 int main(void) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     ofdm_blocks_init();
     int fail = check_channels();
+    fail |= run_comb_vote_timing_and_guard_test("Comb-Vote DC + Timing + TrackGuard ");
     fail |= run_dc_hole_and_snow_through_test("DC-Hole Signed LO + Snow-Through   ");
     fail |= run_shadow_pref_probe_test("Shadow-Candidate pref Probe        ");
     fail |= run_osd_hamming_sync_test("OSD Hamming-Tolerant Sync + Hold   ");

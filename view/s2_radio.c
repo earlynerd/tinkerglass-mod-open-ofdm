@@ -212,6 +212,15 @@ static uint8_t *read_file_all(const char *path, size_t max_bytes, size_t *out_le
     return buf;
 }
 
+static uint32_t s2_fnv1a_32(const uint8_t *buf, size_t n) {
+    uint32_t h = 2166136261u;
+    for (size_t i = 0; i < n; i++) {
+        h ^= buf[i];
+        h *= 16777619u;
+    }
+    return h;
+}
+
 int s2_radio_open(const char *dsp_boot_path, const char *dsp_rpc_path) {
     if (g_s2.fd >= 0) s2_radio_close();
     char path[64];
@@ -272,6 +281,22 @@ int s2_radio_open(const char *dsp_boot_path, const char *dsp_rpc_path) {
         fprintf(stderr, "s2_radio: PING ok (speed=%u, cp_hb=%u)\n", g_s2.st.usb_speed, rsp.v3);
     }
 
+    /* Read live AP firmware build/fork stamp published in SHARERAM (catches stale RAM images too). */
+    {
+        uint8_t binfo[S2_BUILD_INFO_LEN];
+        memset(binfo, 0, sizeof binfo);
+        if (s2_mem_read_raw(fd, S2_BUILD_INFO_ADDR, binfo, S2_BUILD_INFO_LEN) == 0 &&
+            memcmp(binfo, "S2BUILD:", 8) == 0) {
+            binfo[S2_BUILD_INFO_LEN - 1u] = '\0';
+            for (size_t i = 8; i < S2_BUILD_INFO_LEN && binfo[i]; i++) {
+                if (binfo[i] < 0x20u || binfo[i] > 0x7eu) { binfo[i] = '\0'; break; }
+            }
+            fprintf(stderr, "s2_radio: ap_fw=%s\n", (const char *)(binfo + 8));
+        } else {
+            fprintf(stderr, "s2_radio: ap_fw=untagged\n");
+        }
+    }
+
     /* Upload clean-room dsp_boot.bin -> 0x73340000 and dsp_rpc.bin -> 0x73350000. */
     size_t boot_sz = 0u, rpc_sz = 0u;
     uint8_t *boot_buf = read_file_all(dsp_boot_path, 4096u, &boot_sz);
@@ -320,6 +345,7 @@ int s2_radio_open(const char *dsp_boot_path, const char *dsp_rpc_path) {
             free(got);
         }
     }
+    const uint32_t rpc_fnv = s2_fnv1a_32(rpc_buf, rpc_sz);
     free(boot_buf);
     free(rpc_buf);
     if (!w_ok) fprintf(stderr, "s2_radio: DSP asset upload failed\n");
@@ -327,8 +353,8 @@ int s2_radio_open(const char *dsp_boot_path, const char *dsp_rpc_path) {
         s2_radio_close();
         return -1;
     }
-    fprintf(stderr, "s2_radio: CEVA-XC DSP booted in %.1f us (magic=0x%08x)\n",
-            (double)rsp.v1 / 416.0, rsp.v0);
+    fprintf(stderr, "s2_radio: CEVA-XC DSP booted in %.1f us (magic=0x%08x, rpc_fnv=%08x)\n",
+            (double)rsp.v1 / 416.0, rsp.v0, rpc_fnv);
 
     if (!g_s2.amt_lite) {
         if (s2_rpc(fd, S2_USB_OP_AMT_MODE, 1u, 0u, 0u, 0u, &rsp, NULL, 0u) != 0 || rsp.status != 0u) {

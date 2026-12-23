@@ -13,11 +13,15 @@
 #include "s2/s2_crt0.h"
 #include "s2/s2_hw.h"
 #include "s2/s2_cm7.h"
+#include "s2/s2_build_info.h"
 #include "s2/s2_ipc.h"
 #include "s2/s2_l1c_amt.h"
 #include "s2/s2_l1c_amt_lite.h"
 #include "s2/s2_rxdfe.h"
 #include "s2/s2_cp_mrc.h"
+
+__attribute__((used))
+static const char g_cp_build_tag[] = "S2BUILD:" S2_BUILD_ID;
 
 __attribute__((section(".mailbox"), aligned(4)))
 static struct s2_cp_mailbox g_mbox;
@@ -804,8 +808,18 @@ static void cp_mrc_service(void)
 
         g_mrc_ctrl.active_build = 1u;
         {
-            /* Map live NCO offset to carrier index for optional DC-comb notch interpolation */
-            float f_dc = (float)nco_hz * (1024.0f / 27000000.0f);
+            /* Map live NCO offset to carrier index for optional DC-comb notch interpolation
+             * using the actual ring sample rate (27 MS/s wide or 17 MS/s narrowband). */
+            float fs_hz = 27000000.0f;
+            if (s2_amt_lite_active()) {
+                const volatile struct s2_amt_lite_mailbox *amb =
+                    (const volatile struct s2_amt_lite_mailbox *)(uintptr_t)S2_AMT_LITE_MAILBOX_GLOBAL;
+                if (amb->tune.resampler_step > 0x30000000u) fs_hz = 17000000.0f;
+            } else if (S2_REG32(0x71015db8u) == 61440000u && S2_REG32(0x71015dc0u) == 15360000u) {
+                const uint32_t hz = S2_REG32(0x71015dbcu);
+                if (hz >= 15000000u && hz <= 40000000u) fs_hz = (float)hz;
+            }
+            float f_dc = (float)nco_hz * (1024.0f / fs_hz);
             float k_dc = f_dc - 1.0f - (float)g_mrc_eng.sh;
             while (k_dc >=  512.0f) k_dc -= 1024.0f;
             while (k_dc <  -512.0f) k_dc += 1024.0f;

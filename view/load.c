@@ -318,8 +318,39 @@ static const struct { uint32_t addr, val; } BAND_S2[] = {
     { 0x7104940cu, 0x02270000u },
 };
 
+static uint32_t fnv1a_32(const uint8_t *buf, size_t n) {
+    uint32_t h = 2166136261u;
+    for (size_t i = 0; i < n; i++) {
+        h ^= buf[i];
+        h *= 16777619u;
+    }
+    return h;
+}
+
+static void extract_build_tag(const uint8_t *buf, size_t n, char *out, size_t out_sz) {
+    static const char k_pfx[8] = "S2BUILD:";
+    snprintf(out, out_sz, "untagged");
+    if (n < sizeof k_pfx) return;
+    for (size_t i = 0; i + sizeof k_pfx <= n; i++) {
+        if (buf[i] == 'S' && memcmp(buf + i, k_pfx, sizeof k_pfx) == 0) {
+            size_t j = 0;
+            const size_t start = i + sizeof k_pfx;
+            while (start + j < n && j + 1u < out_sz) {
+                uint8_t c = buf[start + j];
+                if (c < 0x20u || c > 0x7eu) break;
+                out[j++] = (char)c;
+            }
+            if (j > 0u) {
+                out[j] = '\0';
+                return;
+            }
+        }
+    }
+}
+
 static int stage_ram_bin(int fd, int tty, const char *label, const uint8_t *buf, size_t n, uint32_t dst_addr) {
     char o[1024];
+    char tag[112];
     uint32_t copy_sz = (uint32_t)((n + 0xfffu) & ~0xfffu);
     uint32_t vec[2] = { 0u, 0u };
     memcpy(vec, buf, sizeof vec);
@@ -328,8 +359,9 @@ static int stage_ram_bin(int fd, int tty, const char *label, const uint8_t *buf,
         return fail("%s copy to 0x%08x failed", label, dst_addr);
     if (!word_is(tty, dst_addr, vec[0]) || !word_is(tty, dst_addr + 4u, vec[1]))
         return fail("%s vector verify failed at 0x%08x", label, dst_addr);
-    fprintf(stderr, "radio: staged %s (%zu B -> 0x%08x, sp=0x%08x pc=0x%08x)\n",
-            label, n, dst_addr, vec[0], vec[1]);
+    extract_build_tag(buf, n, tag, sizeof tag);
+    fprintf(stderr, "radio: staged %s (%zu B -> 0x%08x, sp=0x%08x pc=0x%08x, fnv=%08x, %s)\n",
+            label, n, dst_addr, vec[0], vec[1], fnv1a_32(buf, n), tag);
     return 0;
 }
 
