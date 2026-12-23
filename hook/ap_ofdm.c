@@ -3269,11 +3269,13 @@ static void handle_usb_cmd(const struct s2_usb_cmd *c)
                     uint32_t wr_s_fe = (wr_p_fe >= rx_ring_base && wr_p_fe < rx_ring_base + rx_ring_len)
                                        ? (((wr_p_fe - rx_ring_base) >> 3) & ring_mask) : rd_samp;
                     const uint32_t max_no_good = (g_ofdm_dem.weights_valid && g_ofdm_dem.sym_in >= 2048u) ? 400u : 24u;
-                    /* If CP coherence is low AND post-MRC EVM is terrible (> -8 dB = 0.16, typical of an
-                     * off-boundary ISI lock where continual pilots still correlate!), relock in 40 ms (32 chunks)
-                     * instead of coasting 500 ms outputting snow! */
+                    /* Allow coasting up to 500 ms through snowy -8..-4.5 dB video (matching host snow-through);
+                     * only trigger fast 40 ms relock on severe off-boundary ISI (> -4.5 dB EVM, or > -6 dB with
+                     * >= 8 consecutive no-good chunks)! */
+                    const int severe_isi = (g_ofdm_dem.evm_avg > 0.35f) ||
+                                           (g_ofdm_dem.evm_avg > 0.25f && no_good_chunks >= 8u);
                     const uint32_t max_low_cp  = (g_ofdm_dem.weights_valid && g_ofdm_dem.sym_in >= 2048u)
-                                               ? ((g_ofdm_dem.evm_avg > 0.16f) ? 32u : 400u) : 24u;
+                                               ? (severe_isi ? 32u : 400u) : 24u;
                     if (!ring_lapped && !jump_reanchor && g_ofdm_dem.locked &&
                         no_good_chunks < max_no_good && low_cp_chunks < max_low_cp) {
                         uint32_t dummy_rd = rd_samp;

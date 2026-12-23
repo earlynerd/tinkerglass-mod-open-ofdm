@@ -437,8 +437,8 @@ int s2_radio_tune(int freq_mhz, int band_narrow, int two_ant, int gain_db, int u
                         freq_mhz, (int)trims[0], (int)trims[1], (int)trims[2], (int)trims[3]);
             }
         }
-        const uint32_t lo_off_khz = (uint32_t)radio_s2_lo_khz();
-        const uint32_t cfg_a1 = ant_mask | ((lo_off_khz & 0x7fffu) << 16) |
+        const int lo_off_khz = radio_s2_lo_khz_for_band(band_narrow);
+        const uint32_t cfg_a1 = ant_mask | (((uint32_t)lo_off_khz & 0x7fffu) << 16) |
                                 (band_narrow ? S2_AMT_LITE_CFG_NARROW : 0u);
         if (s2_rpc(g_s2.fd, S2_USB_OP_AMT_LITE, S2_AMT_LITE_CONFIGURE,
                    (uint32_t)freq_mhz * 1000u, cfg_a1, (uint32_t)(int32_t)gain_db, &rsp, NULL, 0u) != 0 ||
@@ -477,8 +477,9 @@ int s2_radio_tune(int freq_mhz, int band_narrow, int two_ant, int gain_db, int u
         return 0;
     }
 
-    const double base_mhz = 5470.0 + (double)radio_s2_lo_khz() / 1000.0;
-    int nf_i = (int)llround((double)freq_mhz - base_mhz) + 0x08ec;
+    const int lo_off_khz = radio_s2_lo_khz();
+    const double base_mhz = 5470.0 + (double)lo_off_khz / 1000.0;
+    int nf_i = (freq_mhz - 5470) + 0x08ec;
     if (nf_i < 0x08ec || nf_i > 0x0adf) {
         fprintf(stderr, "s2_radio: freq %d MHz out of Band 4 range\n", freq_mhz);
         return -1;
@@ -686,7 +687,7 @@ int s2_radio_start(int two_ant, int auto_fe) {
                          ? ((uint32_t)g_s2_opts.track & S2_DEMOD_TRACK_MASK)
                          : ((n_ants >= 2) ? (def_ref | S2_DEMOD_TRACK_XSIGN | S2_DEMOD_TRACK_RECOVER)
                                           : (def_ref | S2_DEMOD_TRACK_RECOVER));
-    const int dc_hole = (radio_s2_lo_khz() < 250) ? 1 : 0;
+    const int dc_hole = (abs(radio_s2_lo_khz()) < 250) ? 1 : 0;
     const int do_hold = (g_s2_opts.gain_hold_db != S2_GAIN_HOLD_OFF) ? 1 : 0;
     uint32_t a0 = ant_mask
                 | S2_FFT_FLAG_SHL3

@@ -1456,10 +1456,342 @@ static int run_sparrow2_edge_dropout_relock_test(const char *label) {
     return pass ? 0 : 1;
 }
 
+/* Unit check for Part 1 (signed LO offset DC-hole centering) and Part 2 (host snow-through & LOCK_RESET recovery). */
+static int run_dc_hole_and_snow_through_test(const char *label) {
+    /* 1. Signed 15-bit LO offset round-trip (-500..+500 kHz) + s2_demod_dc_near @ -92 kHz (K=-3.49) */
+    int lo_ok = 1;
+    const int test_lo[] = { -500, -92, -58, -1, 0, 1, 92, 500 };
+    for (int v : test_lo) {
+        uint32_t packed = 0x0fu | (((uint32_t)v & 0x7fffu) << 16) | (1u << 31);
+        uint32_t raw    = (packed >> 16) & 0x7fffu;
+        int32_t  unpk   = (raw & 0x4000u) ? (int32_t)(raw | 0xffff8000u) : (int32_t)raw;
+        if (unpk != v) lo_ok = 0;
+    }
+    struct s2_ofdm_demod d;
+    s2_ofdm_demod_init(&d, 4);
+    d.sh      = -1;
+    d.dc_skip = 1u;
+    d.dc_q8   = (-92000 * 1024) / (int32_t)(27000000u / 256u); /* -893 => K = -3.49 */
+    auto dc_near_k = [&](int k) { return s2_demod_dc_near(&d, (k + 1 + d.sh) & 1023); };
+    if (!dc_near_k(-4) || !dc_near_k(-3) || !dc_near_k(-2) || dc_near_k(0) || dc_near_k(+4) || dc_near_k(-9)) {
+        lo_ok = 0;
+    }
+
+    /* 2. Host snow-through: confirm zero frames on pre-lock noise, pass-through on -5.5 dB flywheeled
+     *    snow after SEQ_SYNC lock, 1-header recovery after LOCK_RESET, and drop on pure noise (0 dB). */
+    ofdm_frontend_t *fe = ofdm_frontend_create(OFDM_BAND_WIDE);
+    if (!fe) return 1;
+    int got_frames = 0;
+    auto count_cb = [](void *ctx, const uint8_t *, size_t, const ofdm_mode_t *) {
+        (*static_cast<int *>(ctx))++;
+    };
+    static const uint32_t kSeqNeg[2][(OFDM_EQ_NB + 31) / 32] = {
+        { 0x7faf0a14u, 0x9363d294u, 0x2b073e69u, 0x1162841du, 0x1b3372a0u, 0x11260c0du, 0xd3b373a3u,
+          0xeddae0c0u, 0x69d7cbd7u, 0x1b77dab4u, 0x076ac187u, 0x64c8d0a0u, 0x84090303u, 0xdd1beec9u,
+          0x956b870eu, 0x54ec9c69u, 0x844d8b03u, 0x975fefdau, 0x79976bc3u, 0xee98241du, 0x72e0b177u,
+          0xf9f2e59au, 0x163861d7u, 0x7debe689u, 0x59e78f1eu, 0xe8906087u, 0x0d0a1377u, 0x0055ea84u },
+        { 0x18102264u, 0xf9fbdd99u, 0x8d20e978u, 0x040a9d12u, 0x872effc7u, 0xa54ab7c7u, 0x78d3bfd7u,
+          0x91bb562cu, 0x0cb9db1cu, 0xf37edf16u, 0x44a95838u, 0xeb7efd72u, 0xbd5285a1u, 0x1a7c140au,
+          0xb95818b3u, 0xe160ebddu, 0x1c12af74u, 0x99b3441au, 0x9db9f958u, 0x951a9f16u, 0x7ec7264eu,
+          0xd1a3c72eu, 0x95b9db3cu, 0x6ce1428fu, 0xf3e7cf36u, 0xd5a95a3cu, 0x128624ebu, 0x00abf548u }
+    };
+    auto fill_nib_seq = [&](uint8_t nib[448], int which) {
+        std::memset(nib, 0, 448);
+        for (int j = 0; j < OFDM_EQ_NB; j++) {
+            uint8_t pos = uint8_t(((kSeqNeg[which][j >> 5] >> (j & 31)) & 1u) ? 0u : 1u);
+            uint8_t b = uint8_t(pos | 4u); /* outer real-axis BPSK point */
+            if (j & 1) nib[j >> 1] |= uint8_t(b << 4);
+            else       nib[j >> 1] |= b;
+        }
+    };
+    auto fill_nib_qam = [&](uint8_t nib[448], int inner_pct, uint32_t seed) {
+        std::memset(nib, 0, 448);
+        uint32_t x = seed | 1u;
+        for (int j = 0; j < OFDM_EQ_NB; j++) {
+            x ^= x << 13; x ^= x >> 17; x ^= x << 5;
+            uint8_t b = uint8_t(x & 3u);
+            if (int((x >> 8) % 100u) >= inner_pct) b |= uint8_t(((x >> 16) & 3u) ? (((x >> 16) & 3u) << 2) : 4u);
+            if (j & 1) nib[j >> 1] |= uint8_t(b << 4);
+            else       nib[j >> 1] |= b;
+        }
+    };
+
+    uint8_t nib_fill[448], nib_sync[448], nib_clean[448], nib_snow[448], nib_garbage[448];
+    fill_nib_seq(nib_fill, 0);
+    fill_nib_seq(nib_sync, 1);
+    fill_nib_qam(nib_clean, 25, 0x12345u);
+    fill_nib_qam(nib_snow, 46, 0x6789au);   /* heavy snow: 46% inner > old SK_NOISE 0.42 */
+    fill_nib_qam(nib_garbage, 55, 0xabcdeu);
+    const int16_t dl0[6] = { 0, 0, 0, 0, 0, 0 };
+    uint32_t sym = 0u;
+
+    /* (a) Pre-lock pure noise: 600 symbols -> must emit 0 frames */
+    for (int i = 0; i < 600; i++, sym++) {
+        ofdm_frontend_push_s2_pkt(fe, sym, uint8_t(sym & 3u), 32u, 0, 22000u, 1.0f, dl0, nib_garbage, count_cb, &got_frames);
+    }
+    const int f_pre_noise = got_frames;
+
+    /* (b) 4 clean 720p60 frames with real long_every=7 cadence (427 on f%7==2, else 426) */
+    int f_seq = 0;
+    auto push_frame = [&](int send_hdr, int only_sync, uint16_t evm_q15, const uint8_t *data_nib, uint8_t first_flag) {
+        const int f_len = OFDM_MODE_720P60.frame + ((f_seq++ % OFDM_MODE_720P60.long_every) == 2 ? 1 : 0);
+        for (int k = 0; k < f_len; k++, sym++) {
+            const uint8_t *nb = data_nib;
+            uint16_t ax_q15 = 0u; /* axes = 0.0 */
+            if (send_hdr && k < 16) {
+                if (k == 3) { nb = nib_sync; ax_q15 = 29000u; }
+                else if (!only_sync && k != 2) { nb = nib_fill; ax_q15 = 29000u; }
+            }
+            uint8_t fl = uint8_t(1u | 32u | ((k == 0) ? first_flag : 0u));
+            ofdm_frontend_push_s2_pkt(fe, sym, uint8_t(sym & 3u), fl, ax_q15, evm_q15, 1.0f, dl0, nb, count_cb, &got_frames);
+        }
+    };
+    for (int f = 0; f < 4; f++) push_frame(1, 0, 1000u, nib_clean, 0u);
+    const int f_after_clean = got_frames;
+
+    /* (c) 3 flywheeled heavy-snow frames (no headers detected, -5.5 dB EVM = 0.282 => 9240 Q15, inner=46%) */
+    for (int f = 0; f < 3; f++) push_frame(0, 0, 9240u, nib_snow, 0u);
+    const int f_after_snow = got_frames;
+
+    /* (d) 2 flywheeled total-loss garbage frames (evm = 0.55 => 18022 Q15 > BAD_SEQ 0.38) -> must drop */
+    for (int f = 0; f < 2; f++) push_frame(0, 0, 18022u, nib_garbage, 0u);
+    const int f_after_loss = got_frames;
+
+    /* (e) LOCK_RESET followed by 1 frame with ONLY SEQ_SYNC (no 12x SEQ_FILL) -> must recover in 1 frame! */
+    push_frame(1, 1, 9240u, nib_snow, 4u); /* flags |= LOCK_RESET on sym 0 */
+    push_frame(0, 0, 9240u, nib_snow, 0u);
+    const int f_after_rec = got_frames;
+
+    ofdm_frontend_destroy(fe);
+    const bool pass = lo_ok && f_pre_noise == 0 && f_after_clean >= 3 &&
+                      (f_after_snow - f_after_clean) >= 3 &&
+                      (f_after_loss == f_after_snow) &&
+                      (f_after_rec > f_after_loss);
+    std::printf("[%s] lo_ok=%d pre=%d clean=%d snow=+%d loss=+%d rec=+%d %s\n",
+                label, lo_ok, f_pre_noise, f_after_clean,
+                f_after_snow - f_after_clean, f_after_loss - f_after_snow, f_after_rec - f_after_loss,
+                pass ? "ok" : "FAIL");
+    return pass ? 0 : 1;
+}
+
+/* Unit check for shadow-candidate pref probing during locked fades:
+ *   (a) 260-symbol pure-noise fade (crossing bad_streak=128 & 256): original clean pref MUST stay
+ *       intact (never overwritten by single-symbol noise), so symbol 0 after fade is immediately good=1!
+ *   (b) 132-symbol unflagged inter-antenna phase scramble (channel H' != H, no explicit reseed_pending):
+ *       shadow candidate captures at bad_streak=128, verifies on next sym, promotes coherently into pref,
+ *       and recovers good=1 cleanly! */
+static int run_shadow_pref_probe_test(const char *label) {
+    struct s2_ofdm_demod d;
+    s2_ofdm_demod_init(&d, 4);
+    d.sh = -1;
+    d.locked = 1;
+    d.weights_valid = 1u;
+
+    /* Synthetic 4-antenna gathered continual-pilot + DC-hole + comb buffers (148 bins/ant) */
+    int16_t gbuf[4][S2_OFDM_GATHER_PRE_FULL_N * 2];
+    const int16_t *gptrs[4] = { gbuf[0], gbuf[1], gbuf[2], gbuf[3] };
+    std::mt19937 rng(0x50726566u);
+    std::normal_distribution<double> n_clean(0.0, 40.0);
+    std::normal_distribution<double> n_fade(0.0, 2200.0);
+
+    /* Per-antenna, per-pilot base channel H0 (random phases across 4 antennas & 24 pilots) */
+    double h0_re[4][24], h0_im[4][24], h1_re[4][24], h1_im[4][24];
+    std::uniform_real_distribution<double> u_ang(-M_PI, M_PI);
+    for (int a = 0; a < 4; a++) {
+        for (int i = 0; i < 24; i++) {
+            double ph0 = u_ang(rng);
+            double ph1 = u_ang(rng); /* independent frequency-selective channel H1 != H0 */
+            h0_re[a][i] = 3000.0 * std::cos(ph0);
+            h0_im[a][i] = 3000.0 * std::sin(ph0);
+            h1_re[a][i] = 3000.0 * std::cos(ph1);
+            h1_im[a][i] = 3000.0 * std::sin(ph1);
+        }
+    }
+
+    const float wph = -0.04908738521234052f;
+    auto feed_sym = [&](int mode, double sym_phase) -> int {
+        std::memset(gbuf, 0, sizeof gbuf);
+        for (int a = 0; a < 4; a++) {
+            for (int i = 0; i < 24; i++) {
+                double re = 0.0, im = 0.0;
+                if (mode == 0 || mode == 2) {
+                    /* Signal H0 or H1 with exact carrier phase (-wph*(k+1) + sym_phase) */
+                    double ang = sym_phase - double(wph) * double(k_s2_ofdm_pilots[i] + 1);
+                    double cs = std::cos(ang), sn = std::sin(ang);
+                    double hr = (mode == 0) ? h0_re[a][i] : h1_re[a][i];
+                    double hi = (mode == 0) ? h0_im[a][i] : h1_im[a][i];
+                    re = hr * cs - hi * sn + n_clean(rng);
+                    im = hr * sn + hi * cs + n_clean(rng);
+                } else {
+                    re = n_fade(rng);
+                    im = n_fade(rng);
+                }
+                gbuf[a][2 * i]     = int16_t(std::clamp(std::lround(re), -32767L, 32767L));
+                gbuf[a][2 * i + 1] = int16_t(std::clamp(std::lround(im), -32767L, 32767L));
+            }
+        }
+        float c = 0.0f, g = 0.0f, bp = 0.0f;
+        int good = 0, need_w = 0, sl = 0;
+        uint8_t ph = 0u;
+        uint32_t sidx = 0u;
+        s2_ofdm_demod_pre_mrc_gathered_n(&d, gptrs, 1, 0u, 1, &c, &g, &good, &ph, &bp, &need_w, &sl, &sidx);
+        return good;
+    };
+
+    /* 1. Train clean pref on 32 clean H0 symbols */
+    for (int s = 0; s < 32; s++) (void)feed_sym(0, 0.3 * double(s));
+    float saved_re[4][24], saved_im[4][24];
+    std::memcpy(saved_re, d.pref_re, sizeof saved_re);
+    std::memcpy(saved_im, d.pref_im, sizeof saved_im);
+
+    /* 2. Inject 260 symbols of pure noise (crosses bad_streak=128 AND 256!) */
+    int noise_goods = 0;
+    uint32_t max_noise_bs = 0u;
+    for (int s = 0; s < 260; s++) {
+        noise_goods += feed_sym(1, 0.0);
+        if (d.bad_streak > max_noise_bs) max_noise_bs = d.bad_streak;
+    }
+    int pref_preserved = (std::memcmp(saved_re, d.pref_re, sizeof saved_re) == 0 &&
+                          std::memcmp(saved_im, d.pref_im, sizeof saved_im) == 0) ? 1 : 0;
+
+    /* 3. Return to H0 -> VERY FIRST symbol must immediately return good=1! */
+    int first_h0_good = feed_sym(0, 0.5);
+
+    /* 4. Unflagged channel scramble H1 (no explicit reseed_pending): should recover after bad_streak=128 */
+    int h1_rec_sym = -1;
+    for (int s = 0; s < 140; s++) {
+        if (feed_sym(2, 0.25 * double(s)) && h1_rec_sym < 0) h1_rec_sym = s;
+    }
+    int h1_hold_goods = 0;
+    for (int s = 0; s < 16; s++) h1_hold_goods += feed_sym(2, 0.25 * double(140 + s));
+
+    const bool pass = (noise_goods <= 2) && (max_noise_bs >= 130u) && pref_preserved && (first_h0_good == 1) &&
+                      (h1_rec_sym >= 128 && h1_rec_sym <= 135) && (h1_hold_goods == 16);
+    std::printf("[%s] noise_good=%d max_bs=%u preserved=%d imm_rec=%d h1_rec_at=%d h1_hold=%d/16 %s\n",
+                label, noise_goods, max_noise_bs, pref_preserved, first_h0_good, h1_rec_sym, h1_hold_goods,
+                pass ? "ok" : "FAIL");
+    return pass ? 0 : 1;
+}
+
+/* Unit check for OSD datalink Hamming-tolerant sync acquisition & burst hold (optimization #2):
+ *   (a) Acquire superframe sync with 2 bit errors across the 48 sync bits and decode a valid CRC-8 status packet.
+ *   (b) Survive a 1-bit error in a subsequent 6-bit block sync word and decode its payload cleanly.
+ *   (c) Hold lock across 7 consecutive corrupted sync words, then drop lock on the 8th. */
+static int run_osd_hamming_sync_test(const char *label) {
+    ofdm_datalink_t dl;
+    ofdm_datalink_init(&dl);
+
+    static const uint8_t kSync[6] = { 1, 0, 0, 1, 1, 1 };
+    auto crc8_step = [](uint8_t c, uint8_t v) -> uint8_t {
+        c ^= v;
+        for (int k = 0; k < 8; k++) c = (c & 0x80u) ? uint8_t(((c << 1) ^ 0xD5u) & 0xFFu) : uint8_t((c << 1) & 0xFFu);
+        return c;
+    };
+
+    /* Build a valid 21-byte type=0xFF status packet: [0x56, 0x80, 0xFF, 15, payload[15], xor, crc8] */
+    uint8_t pkt[21];
+    pkt[0] = 0x56u; pkt[1] = 0x80u; pkt[2] = 0xFFu; pkt[3] = 15u;
+    for (int i = 0; i < 15; i++) pkt[4 + i] = uint8_t(0x30u + i);
+    uint8_t x = 0u, c = 0u;
+    for (int i = 0; i < 19; i++) { x ^= pkt[i]; c = crc8_step(c, pkt[i]); }
+    pkt[19] = x; pkt[20] = c;
+
+    /* Helper to build one 128-bit coded block (before rate-1/2 K=7 conv encoding). */
+    auto build_blk = [&](uint8_t blk[128], int place, int active, const uint8_t bytes15[15], uint8_t sync_flip_mask) {
+        std::memset(blk, 0, 128);
+        blk[0] = uint8_t(active ? 1 : 0);
+        blk[1] = uint8_t(active ? 1 : 0);
+        for (int i = 0; i < 6; i++) {
+            uint8_t sb = kSync[i] ^ uint8_t(place == 0);
+            if ((sync_flip_mask >> i) & 1u) sb ^= 1u;
+            blk[2 + i] = sb;
+        }
+        if (active) {
+            uint8_t pay[120];
+            std::memset(pay, 0, sizeof pay);
+            for (int d = 0; d < 15; d++) {
+                for (int i = 0; i < 8; i++) {
+                    pay[OFDM_DL_PERM[8 * d + i]] = uint8_t((bytes15[d] >> (7 - i)) & 1u);
+                }
+            }
+            const uint8_t *idle = OFDM_DL_IDLE[place];
+            for (int i = 0; i < 120; i++) {
+                blk[8 + i] = pay[i] ^ uint8_t((idle[1 + i / 8] >> (7 - i % 8)) & 1u);
+            }
+        }
+    };
+
+    /* Convolutional encoder matching view/ofdm_datalink.c (G0=0x6d -> u=im, G1=0x4f -> v=re).
+     * Never zero-pad mid-stream (128 is not a multiple of 3): keep 0..2 residual cells across flushes. */
+    int reg = 0;
+    std::vector<ofdm_cf_t> cells;
+    auto push_bits = [&](const uint8_t *bits, int n, float amp) {
+        for (int i = 0; i < n; i++) {
+            reg = ((reg << 1) | int(bits[i] & 1u)) & 0x7f;
+            float u = (__builtin_parity((unsigned)(reg & 0x6d)) ? 1.0f : -1.0f) * amp;
+            float v = (__builtin_parity((unsigned)(reg & 0x4f)) ? 1.0f : -1.0f) * amp;
+            cells.push_back({ v, u });
+        }
+        size_t full = (cells.size() / 3u) * 3u;
+        for (size_t i = 0; i < full; i += 3u) ofdm_datalink_push(&dl, &cells[i]);
+        cells.erase(cells.begin(), cells.begin() + ptrdiff_t(full));
+    };
+
+    /* (a) 8-block superframe with 2 bit errors across the 48 sync bits -> must acquire sync! */
+    uint8_t blk[128], b15[15];
+    for (int p = 0; p < 8; p++) {
+        uint8_t flip = (p == 1) ? 0x01u : (p == 5) ? 0x08u : 0x00u; /* 2 total sync errors */
+        build_blk(blk, p, 0, b15, flip);
+        push_bits(blk, 128, 1.0f);
+    }
+    /* 2 active blocks carrying our 21-byte packet:
+     * block 8 (place=0) has a 1-bit sync error (must still decode!); block 9 (place=1) is clean. */
+    std::memcpy(b15, pkt, 15);
+    build_blk(blk, 0, 1, b15, 0x04u);
+    push_bits(blk, 128, 1.0f);
+    std::memset(b15, 0, 15);
+    std::memcpy(b15, pkt + 15, 6);
+    build_blk(blk, 1, 1, b15, 0x00u);
+    push_bits(blk, 128, 1.0f);
+    /* Block 10 (place=2, clean idle) flushes block 9 past the 48-bit Viterbi traceback lag. */
+    build_blk(blk, 2, 0, b15, 0x00u);
+    push_bits(blk, 128, 1.0f);
+
+    const int synced_a = dl.synced;
+    const uint32_t pkts_a = dl.osd.packets;
+    const int have_st = dl.osd.have_status && (std::memcmp(dl.osd.status, pkt + 4, 15) == 0);
+
+    /* (b) 7 consecutive severely corrupted sync words (3 bit errors each):
+     *     with OFDM_DL_LAG=64, pushing 7 bad blocks + first 72 bits of the 8th bad block flushes
+     *     block 10 (clean) + all 7 bad blocks (bad_sync == 7 -> still synced!). */
+    for (int k = 0; k < 7; k++) {
+        build_blk(blk, (3 + k) % 8, 0, b15, 0x07u);
+        push_bits(blk, 128, 1.0f);
+    }
+    uint8_t blk8[128];
+    build_blk(blk8, (3 + 7) % 8, 0, b15, 0x07u);
+    push_bits(blk8, 72, 1.0f); /* >= OFDM_DL_LAG (64) so 7th bad block flushes, < 192 so 8th stays buffered */
+    const int held_7 = dl.synced && (dl.bad_sync == 7);
+
+    /* (c) Finish 8th bad block + 1 more block to flush it past Viterbi lag -> bad_sync == 8 -> drop sync! */
+    push_bits(blk8 + 72, 128 - 72, 1.0f);
+    build_blk(blk, (3 + 8) % 8, 0, b15, 0x07u);
+    push_bits(blk, 128, 1.0f);
+    const int dropped_8 = !dl.synced;
+
+    const bool pass = synced_a && (pkts_a >= 1u) && have_st && held_7 && dropped_8;
+    std::printf("[%s] acq_2err=%d pkts=%u status=%d hold7=%d drop8=%d %s\n",
+                label, synced_a, pkts_a, have_st, held_7, dropped_8, pass ? "ok" : "FAIL");
+    return pass ? 0 : 1;
+}
+
 int main(void) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     ofdm_blocks_init();
     int fail = check_channels();
+    fail |= run_dc_hole_and_snow_through_test("DC-Hole Signed LO + Snow-Through   ");
+    fail |= run_shadow_pref_probe_test("Shadow-Candidate pref Probe        ");
+    fail |= run_osd_hamming_sync_test("OSD Hamming-Tolerant Sync + Hold   ");
     fail |= run_sparrow2_phase_c_test("Sparrow2 Phase C 2-Ant MRC 720p60", OFDM_MODE_720P60, OFDM_BAND_WIDE, 0x99, -15500.0);
     fail |= run_sparrow2_phase_c_test("Sparrow2 Phase C 2-Ant MRC 540p90", OFDM_MODE_540P90, OFDM_BAND_WIDE, 0xEE,  +8200.0);
     fail |= run_sparrow2_phase_d_4ant_test("Sparrow2 Phase D 4-Ant 8b MRC 720p60", OFDM_MODE_720P60, OFDM_BAND_WIDE, 0xAA, -11200.0, false);

@@ -43,8 +43,9 @@
 #define S2_AGC_LNA_HI_MIN   9     /* HIGH-LNA regime: +9..+45 dB */
 #define S2_AGC_LNA_UP_THR   13    /* LOW -> HIGH threshold (+13 dB) */
 #define S2_AGC_LNA_DN_THR   4     /* HIGH -> LOW threshold (+4 dB) */
-#define S2_AGC_LNA_CD_TICKS 48u   /* 48 * 1.25 ms = 60 ms LNA cooldown */
-#define S2_AGC_SETTLE_TICKS 32u   /* 32 * 1.25 ms = 40 ms SPI settle hold (zero ping-pong!) */
+#define S2_AGC_LNA_CD_TICKS    48u /* 48 * 1.25 ms = 60 ms LNA cooldown */
+#define S2_AGC_SETTLE_TICKS    32u /* 32 * 1.25 ms = 40 ms SPI settle hold on gain-up (zero ping-pong!) */
+#define S2_AGC_SETTLE_DN_TICKS 16u /* 16 * 1.25 ms = 20 ms faster step-down on fade re-entry */
 
 /* 4x8-bit RXDFE AGC scaling: maps int8 [10..28] LSB linear RFIC sweet spot (target ~17.5,
  * panic >= 90 LSB, hard >= 108 LSB, rail +-127) onto the 280 / 1450 16-bit AGC curve so
@@ -138,6 +139,10 @@ struct s2_auto_fe {
     uint32_t agc_peaks;      /* S2_DEMOD_AGC_PEAKS: panic needs >=3 samples & >=2 ticks post-change */
     uint32_t gain_hold;      /* S2_DEMOD_GAIN_HOLD: lock gain at gain_hold_db */
     int32_t  gain_hold_db;
+    int64_t  bg_re;          /* smoothed mid-symbol (delta=+512) lag-1024 CW correlation (8-sym scale) */
+    int64_t  bg_im;
+    uint32_t bg_valid;
+    uint32_t bg_cp_mask;
 };
 
 /* Static BSS fold buffers for 4x-faster O(N/2) even-offset CP acquisition (6.3 KiB in AP DTCM) */
@@ -446,8 +451,9 @@ static inline int s2_agc_ch_apply(struct s2_agc_ch *ch, int32_t step)
     }
 
     if (next_g == ch->gain_db) return 0;
+    const int stepping_down = (next_g < ch->gain_db);
     ch->gain_db     = next_g;
-    ch->settle_hold = S2_AGC_SETTLE_TICKS;
+    ch->settle_hold = stepping_down ? S2_AGC_SETTLE_DN_TICKS : S2_AGC_SETTLE_TICKS;
     return 1;
 }
 
@@ -974,6 +980,18 @@ static inline void s2_auto_cp_sample_pair(const volatile uint64_t *ring64, uint3
     *out_en = en;
 }
 
+/* Exact variance-preserving CP coherence denominator under a CW tone: sqrt(E_tot^2 - P_tone^2).
+ * Cancelling CW correlation leaves cross-terms (2 * P_tone * P_noise + P_noise^2 = E_tot^2 - P_tone^2),
+ * so normalizing by sqrt(E_tot^2 - P_tone^2) keeps the exact zero-tone false-alarm distribution! */
+static inline uint64_t s2_cp_eff_en(uint64_t tot_en, uint64_t tone_en)
+{
+    if (tot_en == 0ULL) return 1ULL;
+    uint64_t floor_en = (tot_en >> 2) + 1ULL;
+    if (tone_en >= tot_en) return floor_en;
+    uint64_t eff = (uint64_t)s2_isqrt64(tot_en * tot_en - tone_en * tone_en);
+    return (eff > floor_en) ? eff : floor_en;
+}
+
 __attribute__((noinline))
 static int s2_auto_cp_acquire(struct s2_auto_fe *fe, uint32_t ring_base,
                               uint32_t ring_mask, uint32_t base_samp,
@@ -1101,12 +1119,10 @@ static int s2_auto_cp_acquire(struct s2_auto_fe *fe, uint32_t ring_base,
     for (uint32_t i = 0u; i < FINE_TAPS; i++) {
         fine_re0[i] -= avg_re_h;
         fine_im0[i] -= avg_im_h;
-        int32_t e0 = fine_en0[i] - tone_en_h;
-        fine_en0[i] = (e0 > 1) ? e0 : 1;
+        if (fine_en0[i] < 1) fine_en0[i] = 1;
         fine_re1[i] -= avg_re_h;
         fine_im1[i] -= avg_im_h;
-        int32_t e1 = fine_en1[i] - tone_en_h;
-        fine_en1[i] = (e1 > 1) ? e1 : 1;
+        if (fine_en1[i] < 1) fine_en1[i] = 1;
     }
 
     int64_t sr0 = 0LL, si0 = 0LL, se0 = 0LL;
@@ -1148,7 +1164,9 @@ static int s2_auto_cp_acquire(struct s2_auto_fe *fe, uint32_t ring_base,
     }
 
     uint32_t mag = s2_isqrt64(best_m2);
-    uint32_t coh_q10 = (uint32_t)s2_udiv64((uint64_t)mag << 10, (uint64_t)best_en);
+    uint64_t te_all = (uint64_t)(((int64_t)tone_en_h * (int64_t)(2u * S2_OFDM_HALF_CP)) >> 7);
+    uint64_t eff_all = s2_cp_eff_en((uint64_t)best_en, te_all);
+    uint32_t coh_q10 = (uint32_t)s2_udiv64((uint64_t)mag << 10, eff_all);
     if (coh_q10 > 1024u) coh_q10 = 1024u;
 
     uint32_t acq_thr = s2_cp_coh_acq_thr(n_cp_ants) + ((n_acq_syms < 16u) ? 80u : 0u);
@@ -1159,8 +1177,11 @@ static int s2_auto_cp_acquire(struct s2_auto_fe *fe, uint32_t ring_base,
          * correlation, and >= 0.5*acq_thr coherence in BOTH halves! */
         int64_t r0 = b_re0 >> 6, i0 = b_im0 >> 6, e0 = (b_en0 > 64LL) ? (b_en0 >> 6) : 1LL;
         int64_t r1 = b_re1 >> 6, i1 = b_im1 >> 6, e1 = (b_en1 > 64LL) ? (b_en1 >> 6) : 1LL;
-        uint32_t c0 = (uint32_t)s2_udiv64((uint64_t)s2_isqrt64((uint64_t)(r0 * r0 + i0 * i0)) << 10, (uint64_t)e0);
-        uint32_t c1 = (uint32_t)s2_udiv64((uint64_t)s2_isqrt64((uint64_t)(r1 * r1 + i1 * i1)) << 10, (uint64_t)e1);
+        uint64_t te_h = (uint64_t)(((int64_t)tone_en_h * (int64_t)S2_OFDM_HALF_CP) >> 6);
+        uint64_t ee0 = s2_cp_eff_en((uint64_t)e0, te_h);
+        uint64_t ee1 = s2_cp_eff_en((uint64_t)e1, te_h);
+        uint32_t c0 = (uint32_t)s2_udiv64((uint64_t)s2_isqrt64((uint64_t)(r0 * r0 + i0 * i0)) << 10, ee0);
+        uint32_t c1 = (uint32_t)s2_udiv64((uint64_t)s2_isqrt64((uint64_t)(r1 * r1 + i1 * i1)) << 10, ee1);
         int64_t dot = r0 * r1 + i0 * i1;
         uint32_t half_thr = acq_thr >> 1;
         if (b_en0 * 4LL < b_en1 || b_en1 * 4LL < b_en0 || dot <= 0LL || c0 < half_thr || c1 < half_thr) {
@@ -1203,27 +1224,33 @@ static int s2_auto_cp_acquire(struct s2_auto_fe *fe, uint32_t ring_base,
     return 0;
 }
 
-/* Evaluate one multi-antenna CP correlation tap at `delta` (-6, 0, +6) across 4 symbols x 16 even taps */
-static inline void s2_cp_tap_corr(const volatile uint32_t *ring, uint32_t ring_mask,
+/* Evaluate one multi-antenna CP correlation tap at `delta` (-6, 0, +6) across 32/sym_step symbols
+ * (sym_step=4 -> 8 syms for +3 dB cleaner on-time lock metric; sym_step=8 -> 4 syms for early/late)
+ * using 64-bit LDRD AXI loads (2x fewer uncached SHARERAM transactions!). */
+static __attribute__((noinline)) void s2_cp_tap_corr(const volatile uint32_t *ring, uint32_t ring_mask,
                                   uint32_t chunk_start, const struct s2_auto_fe *fe,
-                                  uint32_t cp_mask, int32_t delta,
+                                  uint32_t cp_mask, int32_t delta, uint32_t sym_step,
                                   int64_t *out_re, int64_t *out_im, uint64_t *out_en)
 {
+    const volatile uint64_t *ring64 = (const volatile uint64_t *)(const volatile void *)ring;
     int64_t sr = 0LL, si = 0LL;
     uint64_t se = 0ULL;
+    if (sym_step == 0u) sym_step = 8u;
     if (fe->fmt_4x8b) {
         const int32_t mi0 = fe->dc_i[0], mq0 = fe->dc_q[0];
         const int32_t mi1 = fe->dc_i[1], mq1 = fe->dc_q[1];
         const int32_t mi2 = fe->dc_i[2], mq2 = fe->dc_q[2];
         const int32_t mi3 = fe->dc_i[3], mq3 = fe->dc_q[3];
-        for (uint32_t s = 0u; s < 32u; s += 8u) {
+        for (uint32_t s = 0u; s < 32u; s += sym_step) {
             uint32_t sbase = (uint32_t)((int32_t)(chunk_start + s * S2_OFDM_TSYM) + delta);
             for (uint32_t k = 0u; k < S2_OFDM_CP; k += 2u) {
                 uint32_t idx0 = (sbase + k) & ring_mask;
                 uint32_t idx1 = (sbase + k + S2_OFDM_NFFT) & ring_mask;
+                const uint64_t q0 = ring64[idx0];
+                const uint64_t q1 = ring64[idx1];
                 if (cp_mask & 0x03u) {
-                    uint32_t w0 = ring[(idx0 << 1) + 0u];
-                    uint32_t w1 = ring[(idx1 << 1) + 0u];
+                    uint32_t w0 = (uint32_t)q0;
+                    uint32_t w1 = (uint32_t)q1;
                     if (cp_mask & 0x01u) {
                         int32_t a0 = ((int32_t)(int8_t)(w0 & 0xffu) << 1) + 1 - mi0;
                         int32_t b0 = ((int32_t)(int8_t)((w0 >> 8) & 0xffu) << 1) + 1 - mq0;
@@ -1244,8 +1271,8 @@ static inline void s2_cp_tap_corr(const volatile uint32_t *ring, uint32_t ring_m
                     }
                 }
                 if (cp_mask & 0x0cu) {
-                    uint32_t w0 = ring[(idx0 << 1) + 1u];
-                    uint32_t w1 = ring[(idx1 << 1) + 1u];
+                    uint32_t w0 = (uint32_t)(q0 >> 32);
+                    uint32_t w1 = (uint32_t)(q1 >> 32);
                     if (cp_mask & 0x04u) {
                         int32_t a0 = ((int32_t)(int8_t)(w0 & 0xffu) << 1) + 1 - mi2;
                         int32_t b0 = ((int32_t)(int8_t)((w0 >> 8) & 0xffu) << 1) + 1 - mq2;
@@ -1270,14 +1297,16 @@ static inline void s2_cp_tap_corr(const volatile uint32_t *ring, uint32_t ring_m
     } else {
         const int32_t mi0 = fe->dc_i[0], mq0 = fe->dc_q[0];
         const int32_t mi1 = fe->dc_i[1], mq1 = fe->dc_q[1];
-        for (uint32_t s = 0u; s < 32u; s += 8u) {
+        for (uint32_t s = 0u; s < 32u; s += sym_step) {
             uint32_t sbase = (uint32_t)((int32_t)(chunk_start + s * S2_OFDM_TSYM) + delta);
             for (uint32_t k = 0u; k < S2_OFDM_CP; k += 2u) {
                 uint32_t idx0 = (sbase + k) & ring_mask;
                 uint32_t idx1 = (sbase + k + S2_OFDM_NFFT) & ring_mask;
+                const uint64_t q0 = ring64[idx0];
+                const uint64_t q1 = ring64[idx1];
                 if (cp_mask & 0x01u) {
-                    uint32_t w0 = ring[(idx0 << 1) + 0u];
-                    uint32_t w1 = ring[(idx1 << 1) + 0u];
+                    uint32_t w0 = (uint32_t)q0;
+                    uint32_t w1 = (uint32_t)q1;
                     int32_t a0 = (int32_t)(int16_t)(w0 & 0xffffu) - mi0;
                     int32_t b0 = (int32_t)(int16_t)(w0 >> 16) - mq0;
                     int32_t a1 = (int32_t)(int16_t)(w1 & 0xffffu) - mi0;
@@ -1287,8 +1316,8 @@ static inline void s2_cp_tap_corr(const volatile uint32_t *ring, uint32_t ring_m
                     se += (uint64_t)(int64_t)(a0 * a0 + b0 * b0 + a1 * a1 + b1 * b1) >> 1;
                 }
                 if (cp_mask & 0x02u) {
-                    uint32_t w0 = ring[(idx0 << 1) + 1u];
-                    uint32_t w1 = ring[(idx1 << 1) + 1u];
+                    uint32_t w0 = (uint32_t)(q0 >> 32);
+                    uint32_t w1 = (uint32_t)(q1 >> 32);
                     int32_t a0 = (int32_t)(int16_t)(w0 & 0xffffu) - mi1;
                     int32_t b0 = (int32_t)(int16_t)(w0 >> 16) - mq1;
                     int32_t a1 = (int32_t)(int16_t)(w1 & 0xffffu) - mi1;
@@ -1355,6 +1384,7 @@ static inline void s2_auto_fe_tick(struct s2_auto_fe *fe, uint32_t ring_base, ui
             if ((fe->over_a3 >> 16) > ov_hi)     ov_hi = fe->over_a3 >> 16;
         }
     }
+    uint32_t prev_agc_updates = fe->agc_updates;
     if (!fe->gain_hold) {
         if (fe->fmt_4x8b && s2_amt_lite_active()) {
             /* Independent per-antenna RFIC gain control on standalone L1C (4x8-bit):
@@ -1403,15 +1433,37 @@ static inline void s2_auto_fe_tick(struct s2_auto_fe *fe, uint32_t ring_base, ui
     const volatile uint32_t *ring = (const volatile uint32_t *)(uintptr_t)ring_base;
     int64_t  on_re = 0LL, on_im = 0LL;
     uint64_t on_en = 1ULL;
-    s2_cp_tap_corr(ring, ring_mask, chunk_start_samp, fe, cp_mask, 0, &on_re, &on_im, &on_en);
+    s2_cp_tap_corr(ring, ring_mask, chunk_start_samp, fe, cp_mask, 0, 4u, &on_re, &on_im, &on_en);
+
+    /* Measure mid-symbol body (delta=+512, 4 syms) lag-1024 correlation to cancel stationary CW tones
+     * (e.g. NCO-shifted RFIC LO leakage at -92 kHz / -58 kHz / +500 kHz) without attenuating real CP! */
+    int64_t  bg_re = 0LL, bg_im = 0LL;
+    uint64_t bg_en = 1ULL;
+    s2_cp_tap_corr(ring, ring_mask, chunk_start_samp, fe, cp_mask, 512, 8u, &bg_re, &bg_im, &bg_en);
+    bg_re <<= 1; /* match 8-symbol on_re/on_im scale */
+    bg_im <<= 1;
+    if (!fe->bg_valid || fe->agc_updates != prev_agc_updates || fe->bg_cp_mask != cp_mask) {
+        fe->bg_re      = bg_re;
+        fe->bg_im      = bg_im;
+        fe->bg_valid   = 1u;
+        fe->bg_cp_mask = cp_mask;
+    } else {
+        fe->bg_re += (bg_re - fe->bg_re) >> 3;
+        fe->bg_im += (bg_im - fe->bg_im) >> 3;
+    }
+    on_re -= fe->bg_re;
+    on_im -= fe->bg_im;
 
     /* Scale down before squaring so on_re^2 + on_im^2 never overflows uint64_t */
-    int64_t  sr = on_re >> 5, si = on_im >> 5;
+    int64_t  sr = on_re >> 6, si = on_im >> 6;
     uint64_t mag2_on = (uint64_t)(sr * sr + si * si);
     uint32_t mag_on  = s2_isqrt64(mag2_on);
-    uint64_t en_s    = (on_en >> 5);
+    uint64_t en_s    = (on_en >> 6);
     if (en_s == 0ULL) en_s = 1ULL;
-    uint32_t coh_q10 = (uint32_t)s2_udiv64((uint64_t)mag_on << 10, en_s);
+    int64_t  br_s = fe->bg_re >> 6, bi_s = fe->bg_im >> 6;
+    uint64_t bg_tone_s = (uint64_t)s2_isqrt64((uint64_t)(br_s * br_s + bi_s * bi_s));
+    uint64_t eff_en_s  = s2_cp_eff_en(en_s, bg_tone_s);
+    uint32_t coh_q10 = (uint32_t)s2_udiv64((uint64_t)mag_on << 10, eff_en_s);
     if (coh_q10 > 1024u) coh_q10 = 1024u;
     fe->cp_coh_q10 = coh_q10;
 
@@ -1436,9 +1488,11 @@ static inline void s2_auto_fe_tick(struct s2_auto_fe *fe, uint32_t ring_base, ui
          * 20 ms cooldown) — rejects indoor multipath CP asymmetry -> smooth unidirectional crystal tracking! */
         int64_t  er = 0LL, ei = 0LL, lr = 0LL, li = 0LL;
         uint64_t ee = 1ULL, le = 1ULL;
-        s2_cp_tap_corr(ring, ring_mask, chunk_start_samp, fe, cp_mask, -6, &er, &ei, &ee);
-        s2_cp_tap_corr(ring, ring_mask, chunk_start_samp, fe, cp_mask, +6, &lr, &li, &le);
+        s2_cp_tap_corr(ring, ring_mask, chunk_start_samp, fe, cp_mask, -6, 8u, &er, &ei, &ee);
+        s2_cp_tap_corr(ring, ring_mask, chunk_start_samp, fe, cp_mask, +6, 8u, &lr, &li, &le);
 
+        er -= fe->bg_re >> 1; ei -= fe->bg_im >> 1;
+        lr -= fe->bg_re >> 1; li -= fe->bg_im >> 1;
         er >>= 5; ei >>= 5; lr >>= 5; li >>= 5;
         uint64_t m2_e = (uint64_t)(er * er + ei * ei);
         uint64_t m2_l = (uint64_t)(lr * lr + li * li);

@@ -10,10 +10,11 @@
 #include <arm_neon.h>
 #endif
 
-#define FLY_MAX        30
-#define BAD_SYM        0.065f  /* -11.9 dB EVM (watchable weak frames without sequence lock) */
-#define BAD_SEQ        0.115f  /* -9.4 dB EVM when SEQ_SYNC/SEQ_FILL header sequences are locked */
-#define SEQ_KEEP       80000   /* keep sequence mode active for ~3 s after last confirmed SEQ_SYNC header */
+#define FLY_MAX        180     /* ~3.0 s flywheel at 60 fps (keeps frame cadence across deep fades) */
+#define BAD_SYM_INIT   0.080f  /* -11.0 dB EVM gate before first valid frame (rejects empty-channel noise) */
+#define BAD_SYM        0.200f  /* -7.0 dB EVM snow-through gate without sequence lock */
+#define BAD_SEQ        0.380f  /* -4.2 dB EVM snow-through gate when SEQ_SYNC/SEQ_FILL cadence is locked */
+#define SEQ_KEEP       120000  /* keep sequence mode active for ~4.5 s after last confirmed SEQ_SYNC header */
 #define S2_GAP_MOST    4096u
 #define S2_LOCK_WINDOW 256u
 
@@ -105,7 +106,8 @@ static void layout_init(void) {
 #define SK_CLEAN     0.258f
 #define SK_MIN       0.1f
 #define SK_MAX       0.3f
-#define SK_NOISE     0.42f
+#define SK_NOISE      0.42f
+#define SK_NOISE_SNOW 0.50f
 #define SK_LOUD      1.08f
 #define SK_QUIET     0.14f
 #define SK_AXES_QAM  (-0.15f)
@@ -610,7 +612,9 @@ void ofdm_frontend_push_s2_pkt(ofdm_frontend_t *fe, uint32_t sym_idx, uint8_t ph
         fe->special_run  = 0;
         fe->seq_run      = 0;
         fe->seq_not      = 0;
-        fe->seq_left     = 0;
+        /* Preserve SEQ_SYNC/SEQ_FILL mode knowledge (capped at ~2 s grace) so post-relock
+         * recovery locks on the very first SEQ_SYNC symbol instead of waiting for 12 SEQ_FILLs. */
+        if (fe->seq_left > SEQ_KEEP / 2) fe->seq_left = SEQ_KEEP / 2;
         fe->sync_at      = 0;
         fe->have_start   = 0;
         fe->rhythm       = 0;
@@ -665,10 +669,13 @@ void ofdm_frontend_push_s2_pkt(ofdm_frontend_t *fe, uint32_t sym_idx, uint8_t ph
     const float axes  = (flags & 32u) ? ((float)(int16_t)inner_q15 / 32767.0f) : 0.0f;
 
     if (dl_iq) {
+        /* Soft-erasure weighting: attenuate OSD branch metrics on low-coherence (!good) symbols
+         * so uncertain pilot phase doesn't poison the convolutional Viterbi path across fades. */
+        const float dl_w = good ? (1.0f / 4096.0f) : (0.25f / 4096.0f);
         ofdm_cf_t dlc[3];
         for (int i = 0; i < 3; i++) {
-            dlc[i].re = (float)dl_iq[2 * i]     * (1.0f / 4096.0f);
-            dlc[i].im = (float)dl_iq[2 * i + 1] * (1.0f / 4096.0f);
+            dlc[i].re = (float)dl_iq[2 * i]     * dl_w;
+            dlc[i].im = (float)dl_iq[2 * i + 1] * dl_w;
         }
         ofdm_datalink_push(&fe->dl, dlc);
     }
@@ -696,16 +703,25 @@ void ofdm_frontend_push_s2_pkt(ofdm_frontend_t *fe, uint32_t sym_idx, uint8_t ph
 
     fe_start_frame(fe, s, picture);
     if (fe->in_frame && !fe->frame_sched && !vm_symbol(&fe->vtx_mode, (int)(s - fe->frame_start), picture)) {
-        fe->in_frame = 0;
-        fe->dropped++;
+        if (!fe->vtx_mode.told && !fe->vtx_mode.vote.settled) {
+            fe->in_frame = 0;
+            fe->dropped++;
+        } else {
+            /* Once mode is confirmed/settled, don't abort a snowy frame on noisy header symbols. */
+            fe->vtx_mode.agreed = 1;
+        }
     }
 
     const ofdm_mode_t *m = vm_mode(&fe->vtx_mode);
     int deliver = 0;
     if (fe->in_frame && s >= fe->frame_start + (uint64_t)m->picture_from) {
-        const int noise = inner > SK_NOISE;
+        const int have_video = (fe->frames > 0u) ? 1 : 0;
+        const float noise_thr = have_video ? SK_NOISE_SNOW : SK_NOISE;
+        const int noise = inner > noise_thr;
         fe->frame_syms++;
-        const double bad_thr = (fe->seq_left > 0) ? (double)BAD_SEQ : (double)BAD_SYM;
+        const double bad_thr = (fe->seq_left > 0)
+                             ? (have_video ? (double)BAD_SEQ : (double)BAD_SYM)
+                             : (have_video ? (double)BAD_SYM : (double)BAD_SYM_INIT);
         if (fe->frame_sched && err > bad_thr) fe->frame_bad++;
         if (noise) fe->frame_noise++;
         ps_symbol(&fe->picture, (int)(s - fe->frame_start), picture, sk_quiet(&fe->kinds));
@@ -716,6 +732,9 @@ void ofdm_frontend_push_s2_pkt(ofdm_frontend_t *fe, uint32_t sym_idx, uint8_t ph
             if (is_fill || is_sync || axes > 0.7f) take_cells = 0;
             else if (at_p != PLACE_BEFORE || fe->picture.run > 1 || m->picture_from <= MR_SHORT_TO) take_cells = 1;
             else take_cells = sk_picture_cells(&fe->kinds, s, sh, at_p, s2_own_const, &inner);
+        } else if (have_video && fe->frame_sched && at_p == PLACE_INSIDE && axes <= SK_AXES_ON) {
+            /* Keep macroblock cell alignment intact during flywheeled snowy frames */
+            take_cells = 1;
         } else {
             take_cells = sk_picture_cells(&fe->kinds, s, sh, at_p, s2_own_const, &inner);
         }
@@ -734,7 +753,7 @@ void ofdm_frontend_push_s2_pkt(ofdm_frontend_t *fe, uint32_t sym_idx, uint8_t ph
         if (fe->n_cells >= ofdm_mode_stream(m) || s == fe->frame_start + (uint64_t)m->frame + OFDM_TAIL_END + 1u) {
             fe->in_frame = 0;
             const int drop_bad   = (fe->frame_sched && 2 * fe->frame_bad > fe->frame_syms);
-            const int drop_noise = (fe->seq_left == 0 || fe->frame_sched) && (2 * fe->frame_noise > fe->frame_syms);
+            const int drop_noise = ((fe->seq_left == 0 || !have_video) && (2 * fe->frame_noise > fe->frame_syms));
             if (drop_bad || drop_noise) {
                 fe->dropped++;
             } else {

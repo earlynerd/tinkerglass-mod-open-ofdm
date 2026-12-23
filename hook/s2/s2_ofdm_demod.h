@@ -263,13 +263,16 @@ struct s2_ofdm_demod {
     uint32_t timing_jump_req;           /* 1 when |delta| > S2_DEMOD_MOVE_MAX -> AP triggers CP re-anchor */
     uint32_t fast_reseed_req;           /* 1 after brief-fade pref re-seed or AGC step -> immediate CP rebuild */
     uint32_t need_rec_build;            /* 1 after >=8 bad syms -> trigger rebuild on 2 consecutive good syms */
-    uint32_t reseed_pending;            /* 1: re-seed pref at existing last_g without faking good=1 */
-    uint32_t just_reseeded;             /* 1 on symbol right after reseed_pending (soft gate + fast 2-sym avg) */
+    uint32_t reseed_pending;            /* 1: explicit slope-preserving pref reseed (LNA switch / cold start) */
+    uint32_t just_reseeded;             /* 1 on symbol right after reseed/promotion (soft gate + fast avg) */
+    uint32_t cand_state;                /* shadow pref probe during locked fades: 0=idle, 1=capture, 2=verify */
     uint32_t known_mode;                /* 1 when CP confirmed 0x2b1u comb signs -> joint 24-pilot sign vote */
 
     /* Per-antenna continual pilot phase reference (24 bins) & DC-hole noise variance (up to 4 ants!) */
     float    pref_re[S2_DEMOD_MAX_ANTS][24];
     float    pref_im[S2_DEMOD_MAX_ANTS][24];
+    float    cand_re[S2_DEMOD_MAX_ANTS][24]; /* shadow candidate pref (only promoted if verified on next sym) */
+    float    cand_im[S2_DEMOD_MAX_ANTS][24];
     float    inv_pp[24];                /* cached 1 / (sum_a |pref[a]|^2 + 1e-30) */
     float    noise[S2_DEMOD_MAX_ANTS];
 
@@ -445,6 +448,7 @@ static inline void s2_ofdm_demod_relock(struct s2_ofdm_demod *d)
     d->need_rec_build  = 0u;
     d->reseed_pending  = 0u;
     d->just_reseeded   = 0u;
+    d->cand_state      = 0u;
     d->known_mode      = 0u;
     for (int a = 0; a < S2_DEMOD_MAX_ANTS; a++) d->noise[a] = -1.0f;
     for (int o = 0; o < 4; o++) d->ph_votes[o] = 0.0f;
@@ -467,6 +471,7 @@ static inline void s2_ofdm_demod_relock(struct s2_ofdm_demod *d)
 static S2_DEMOD_NOINLINE void s2_ofdm_demod_shift_ref(struct s2_ofdm_demod *d, int delta_samps)
 {
     if (!d->have_ref || delta_samps == 0) return;
+    d->cand_state = 0u;
     const float omega = (float)delta_samps * (6.283185307f / 1024.0f);
     const int   na    = d->ants;
     const int   two   = (na == 2);
@@ -1703,6 +1708,119 @@ static inline void s2_ofdm_recompute_inv_pp(struct s2_ofdm_demod *d, uint32_t ac
     d->inv_pp_mask = act_mask;
 }
 
+/* Helper: slope-preserving capture of 24 continual pilots into dst_re/im[0..na-1][24] at slope g_keep. */
+static S2_DEMOD_SMALL void s2_ofdm_capture_pref_slope(const int16_t *const g_ptrs[S2_DEMOD_MAX_ANTS],
+                                                      int na, float g_keep, float c_off,
+                                                      float dst_re[S2_DEMOD_MAX_ANTS][24],
+                                                      float dst_im[S2_DEMOD_MAX_ANTS][24],
+                                                      int blend_half)
+{
+    static const uint8_t k_rstep[23] = { 3, 2, 4, 1, 2, 0, 6, 1, 1, 2, 2, 7, 4, 6, 1, 6, 1, 4, 0, 1, 5, 2, 2 };
+    const float kS   = 1.0f / 32768.0f;
+    const float wph  = -0.04908738521234052f;
+    const float dg_r = wph - g_keep;
+    float u4c, u4s, rc[8], rs[8];
+    s2_sincosf_fast(4.0f * dg_r, &u4s, &u4c);
+    const float u8c = u4c * u4c - u4s * u4s, u8s = 2.0f * u4c * u4s;
+    rc[0] = u8c * u8c - u8s * u8s;  rs[0] = 2.0f * u8c * u8s;
+    rc[1] = rc[0] * rc[0] - rs[0] * rs[0];  rs[1] = 2.0f * rc[0] * rs[0];
+    rc[2] = rc[1] * u8c - rs[1] * u8s;  rs[2] = rc[1] * u8s + rs[1] * u8c;
+    rc[3] = rc[2] * u4c - rs[2] * u4s;  rs[3] = rc[2] * u4s + rs[2] * u4c;
+    rc[4] = rc[1] * rc[0] - rs[1] * rs[0];  rs[4] = rc[1] * rs[0] + rs[1] * rc[0];
+    rc[5] = rc[4] * u4c - rs[4] * u4s;  rs[5] = rc[4] * u4s + rs[4] * u4c;
+    rc[6] = rc[0] * u8c - rs[0] * u8s;  rs[6] = rc[0] * u8s + rs[0] * u8c;
+    const float c64 = rc[1] * rc[1] - rs[1] * rs[1], s64 = 2.0f * rc[1] * rs[1];
+    rc[7] = c64 * rc[4] - s64 * rs[4];  rs[7] = c64 * rs[4] + s64 * rc[4];
+    float cs, sn;
+    s2_sincosf_fast(wph * (-443.0f) - c_off - g_keep * (-444.0f), &sn, &cs);
+    S2_DEMOD_NO_UNROLL
+    for (int i = 0; i < 24; i++) {
+        for (int a = 0; a < na; a++) {
+            const int16_t *ga = g_ptrs[a];
+            float r = (float)ga[2 * i] * kS, im = (float)ga[2 * i + 1] * kS;
+            float er = r * cs - im * sn, ei = r * sn + im * cs;
+            if (blend_half) {
+                dst_re[a][i] = 0.5f * (dst_re[a][i] + er);
+                dst_im[a][i] = 0.5f * (dst_im[a][i] + ei);
+            } else {
+                dst_re[a][i] = er;
+                dst_im[a][i] = ei;
+            }
+        }
+        if (i < 23) {
+            const int t = k_rstep[i];
+            const float nc = cs * rc[t] - sn * rs[t];
+            sn = cs * rs[t] + sn * rc[t];
+            cs = nc;
+        }
+    }
+}
+
+/* Verify a shadow candidate pref captured on the previous symbol: only promote into d->pref_re/im
+ * (as a coherent 2-symbol average!) if the candidate correlates strongly (coh >= 0.59, <0.02% FAR)
+ * AND beats the existing pref by >2x in coherence^2. Protects clean pref from noisy overwrites! */
+static S2_DEMOD_SMALL void s2_ofdm_verify_cand_pref(struct s2_ofdm_demod *d,
+                                                    const int16_t *const g_ptrs[S2_DEMOD_MAX_ANTS],
+                                                    uint32_t act_mask, float g_hold,
+                                                    float orig_s2, float orig_sum_p2)
+{
+    const float kS = 1.0f / 32768.0f;
+    const int   na = d->ants;
+    float pp[24], sum_pp = 0.0f;
+    float zr[24], zi[24];
+    for (int i = 0; i < 24; i++) { pp[i] = 0.0f; zr[i] = 0.0f; zi[i] = 0.0f; }
+    for (int a = 0; a < na; a++) {
+        if (!(act_mask & (1u << (uint32_t)a))) continue;
+        const int16_t *ga = g_ptrs[a];
+        const float *cr = d->cand_re[a], *ci = d->cand_im[a];
+        S2_DEMOD_NO_UNROLL
+        for (int i = 0; i < 24; i++) {
+            float r = (float)ga[2 * i], im = (float)ga[2 * i + 1];
+            float pr = cr[i], pi = ci[i];
+            pp[i] += pr * pr + pi * pi;
+            zr[i] += r * pr + im * pi;
+            zi[i] += im * pr - r * pi;
+        }
+    }
+    for (int i = 0; i < 24; i++) sum_pp += pp[i];
+    const float floor_pp = (sum_pp * (0.25f / 24.0f)) + 1e-30f;
+    float ur[24], ui[24];
+    S2_DEMOD_NO_UNROLL
+    for (int i = 0; i < 24; i++) {
+        float invp = (1.0f / (pp[i] + floor_pp)) * kS;
+        float wc = k_s2_pil_w_cs[i] * invp;
+        float ws = k_s2_pil_w_sn[i] * invp;
+        ur[i] = zr[i] * wc - zi[i] * ws;
+        ui[i] = zr[i] * ws + zi[i] * wc;
+    }
+    float vr[24], vi[24];
+    float sre = 0.0f, sim = 0.0f, sum_p2 = 0.0f;
+    if (s2_fabsf(g_hold) >= 0.0005f) {
+        s2_ofdm_pil_derot_exact(ur, ui, g_hold, vr, vi, &sre, &sim, &sum_p2);
+    } else {
+        for (int i = 0; i < 24; i++) {
+            sre    += ur[i];
+            sim    += ui[i];
+            sum_p2 += ur[i] * ur[i] + ui[i] * ui[i];
+        }
+    }
+    const float s2 = sre * sre + sim * sim;
+    if (sum_p2 > 1e-24f && s2 >= 8.4f * sum_p2 &&
+        (orig_sum_p2 <= 1e-24f || s2 * orig_sum_p2 > 2.0f * orig_s2 * sum_p2)) {
+        const float c_c = s2_atan2f(sim, sre);
+        for (int a = 0; a < na; a++) {
+            for (int i = 0; i < 24; i++) {
+                d->pref_re[a][i] = d->cand_re[a][i];
+                d->pref_im[a][i] = d->cand_im[a][i];
+            }
+        }
+        s2_ofdm_capture_pref_slope(g_ptrs, na, g_hold, c_c, d->pref_re, d->pref_im, 1);
+        s2_ofdm_recompute_inv_pp(d, act_mask);
+        d->just_reseeded  = 1u;
+        d->need_rec_build = 2u;
+    }
+}
+
 /*
  * Generalized 1/2/4-antenna Step 1 (per symbol, BEFORE CEVA-XC MRC):
  *   - Reads contiguous CEVA-XC gathered buffers `g_ptrs[0..ants-1]` (64 or 148 bins each)
@@ -1747,44 +1865,17 @@ static S2_DEMOD_NOINLINE void s2_ofdm_demod_pre_mrc_gathered_n(struct s2_ofdm_de
         d->g_filt_valid   = 0u;
         d->reseed_pending = 0u;
         d->just_reseeded  = 0u;
+        d->cand_state     = 0u;
     } else if (d->reseed_pending) {
-        /* Mid-stream slope-preserving reseed (LNA switch or prolonged fade):
+        /* Explicit mid-stream slope-preserving reseed (LNA switch or cold startup):
          * derotates by existing smoothed slope so g_out never teleports relative to W/CP ring,
          * and keeps good=0 on this symbol so noise never self-correlates to fake good=1! */
-        static const uint8_t k_rstep[23] = { 3, 2, 4, 1, 2, 0, 6, 1, 1, 2, 2, 7, 4, 6, 1, 6, 1, 4, 0, 1, 5, 2, 2 };
         const float g_keep = d->g_filt_valid ? d->g_filt : d->last_g;
-        const float dg_r   = wph - g_keep;
-        float u4c, u4s, rc[8], rs[8];
-        s2_sincosf_fast(4.0f * dg_r, &u4s, &u4c);
-        const float u8c = u4c * u4c - u4s * u4s, u8s = 2.0f * u4c * u4s;
-        rc[0] = u8c * u8c - u8s * u8s;  rs[0] = 2.0f * u8c * u8s;
-        rc[1] = rc[0] * rc[0] - rs[0] * rs[0];  rs[1] = 2.0f * rc[0] * rs[0];
-        rc[2] = rc[1] * u8c - rs[1] * u8s;  rs[2] = rc[1] * u8s + rs[1] * u8c;
-        rc[3] = rc[2] * u4c - rs[2] * u4s;  rs[3] = rc[2] * u4s + rs[2] * u4c;
-        rc[4] = rc[1] * rc[0] - rs[1] * rs[0];  rs[4] = rc[1] * rs[0] + rs[1] * rc[0];
-        rc[5] = rc[4] * u4c - rs[4] * u4s;  rs[5] = rc[4] * u4s + rs[4] * u4c;
-        rc[6] = rc[0] * u8c - rs[0] * u8s;  rs[6] = rc[0] * u8s + rs[0] * u8c;
-        const float c64 = rc[1] * rc[1] - rs[1] * rs[1], s64 = 2.0f * rc[1] * rs[1];
-        rc[7] = c64 * rc[4] - s64 * rs[4];  rs[7] = c64 * rs[4] + s64 * rc[4];
-        float cs, sn;
-        s2_sincosf_fast(wph * (-443.0f) - g_keep * (-444.0f), &sn, &cs);
-        for (int i = 0; i < 24; i++) {
-            for (int a = 0; a < na; a++) {
-                const int16_t *ga = g_ptrs[a];
-                float r = (float)ga[2 * i] * kS, im = (float)ga[2 * i + 1] * kS;
-                d->pref_re[a][i] = r * cs - im * sn;
-                d->pref_im[a][i] = r * sn + im * cs;
-            }
-            if (i < 23) {
-                const int t = k_rstep[i];
-                const float nc = cs * rc[t] - sn * rs[t];
-                sn = cs * rs[t] + sn * rc[t];
-                cs = nc;
-            }
-        }
+        s2_ofdm_capture_pref_slope(g_ptrs, na, g_keep, 0.0f, d->pref_re, d->pref_im, 0);
         s2_ofdm_recompute_inv_pp(d, act_mask);
         d->reseed_pending = 0u;
         d->just_reseeded  = 1u;
+        d->cand_state     = 0u;
         reseeded_now      = 1;
     } else if (d->inv_pp_mask != act_mask) {
         s2_ofdm_recompute_inv_pp(d, act_mask);
@@ -1793,6 +1884,7 @@ static S2_DEMOD_NOINLINE void s2_ofdm_demod_pre_mrc_gathered_n(struct s2_ofdm_de
     /* 1. Continual-pilot correlation: antenna-outer linear reads (3 cache lines/ant, 0 vdiv!) */
     const float g_hold = d->g_filt_valid ? d->g_filt : d->last_g;
     float c = d->last_c, g = g_hold, g_raw = g_hold;
+    float orig_s2 = 0.0f, orig_sum_p2 = 0.0f;
     int   good = 0;
     const int was_reseeded = (!reseeded_now && d->just_reseeded != 0u) ? 1 : 0;
     if (!reseeded_now) {
@@ -1874,6 +1966,8 @@ static S2_DEMOD_NOINLINE void s2_ofdm_demod_pre_mrc_gathered_n(struct s2_ofdm_de
          * 7.2 * sum_p2 (~0.55) to break out of a fade (cuts pure-noise false-good spikes 3.3x). */
         const float coh_gate = (d->bad_streak >= 2u && !was_reseeded) ? 7.2f : 6.0f;
         good = (s2 >= coh_gate * sum_p2 && sum_p2 > 1e-24f) ? 1 : 0;
+        orig_s2     = s2;
+        orig_sum_p2 = sum_p2;
 
         c     = c0;
         g_raw = g0_s;
@@ -1909,12 +2003,27 @@ static S2_DEMOD_NOINLINE void s2_ofdm_demod_pre_mrc_gathered_n(struct s2_ofdm_de
         }
     }
 
+    /* Shadow-candidate pref verification/capture during locked fades:
+     * Never overwrite a clean pref with a single noisy symbol! Only promote a candidate after
+     * confirming strong coherence across 2 consecutive symbols (and >2x stronger than existing pref). */
+    if (!reseeded_now) {
+        if (good) {
+            d->cand_state = 0u;
+        } else if (d->cand_state == 2u) {
+            d->cand_state = 0u;
+            s2_ofdm_verify_cand_pref(d, g_ptrs, act_mask, g_hold, orig_s2, orig_sum_p2);
+        } else if (d->cand_state == 1u) {
+            s2_ofdm_capture_pref_slope(g_ptrs, na, g_hold, 0.0f, d->cand_re, d->cand_im, 0);
+            d->cand_state = 2u;
+        }
+    }
+
     uint32_t prev_bad = d->bad_streak;
     int was_good = (prev_bad == 0u) ? 1 : 0;
     d->bad_streak = good ? 0u : (prev_bad + 1u);
-    /* Hold intact pref across short edge-of-range fades (<5 ms once locked) so brief fades recover in 0 syms!
-     * During startup (!weights_valid) reseed every 16 bad syms; once locked reseed only every 128 bad syms
-     * (never faking good=1 so bad_streak keeps advancing monotonically on pure noise). */
+    /* Hold intact pref across edge-of-range fades!
+     * During cold startup (!weights_valid), direct reseed every 16 bad syms; once locked, probe a
+     * verified 2-symbol shadow candidate every 128 bad syms instead of blindly overwriting pref. */
     if (good && d->need_rec_build) {
         d->need_rec_build--;
         if (d->need_rec_build == 0u && d->weights_valid) d->fast_reseed_req = 1u;
@@ -1923,7 +2032,7 @@ static S2_DEMOD_NOINLINE void s2_ofdm_demod_pre_mrc_gathered_n(struct s2_ofdm_de
     } else if (!d->weights_valid && d->bad_streak >= 16u && (d->bad_streak & 15u) == 0u) {
         d->reseed_pending = 1u;
     } else if (d->weights_valid && d->bad_streak >= 128u && (d->bad_streak & 127u) == 0u) {
-        d->reseed_pending = 1u;
+        d->cand_state = 1u;
     }
     const uint32_t lost_thr = (d->weights_valid && d->sym_in >= 2048u) ? 12800u : 384u;
     if (d->bad_streak == lost_thr) { d->lost_ref = 1u; }

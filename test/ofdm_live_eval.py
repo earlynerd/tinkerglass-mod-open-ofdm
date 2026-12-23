@@ -377,7 +377,7 @@ def main() -> int:
     ap.add_argument("--gain", type=int, default=12, help="Initial RF gain dB (default: 12).")
     ap.add_argument("--nco", type=int, choices=(0, 1), default=1, help="Enable +500 kHz RXDFE NCO (default: 1).")
     ap.add_argument("--iqmc", type=int, choices=(0, 1, 2), default=None, help="IQMC mode: 0=off, 1=AUTO_IQMC, 2=neutral (default: view default = 2).")
-    ap.add_argument("--lo-offset-khz", type=int, default=None, help="Sparrow2 LO offset kHz (0..500; default: view default = 0).")
+    ap.add_argument("--lo-offset-khz", type=int, default=None, help="Sparrow2 LO offset kHz (-500..500; default: -92 wide / -58 narrow).")
     ap.add_argument("--track", type=int, default=None, help="Demod tracking bitmask (default: auto = 12 for 2-ant, 10 for 1-ant).")
     ap.add_argument("--gain-hold", type=int, default=None, help="Hold RF gain fixed at dB (-15..45) for bench A/B tests.")
     ap.add_argument("--slip", type=int, choices=(0, 1), default=None, help="Toggle S2_DEMOD_SLIP (default: 1).")

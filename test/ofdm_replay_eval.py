@@ -452,6 +452,11 @@ def run_no_signal_scenario(
         r"\[live-eval\] ovr-diag:.*skips=(\d+) restarts=(\d+)",
         out,
     )
+    m_tuned = re.search(
+        r"s2_radio: AMT Lite tuned (\d+) MHz \(lo=(\d+) kHz,",
+        out,
+    )
+    expected_nco_hz = (int(m_tuned.group(2)) - int(m_tuned.group(1)) * 1000) * 1000 if m_tuned else 0
 
     metrics: dict[str, object] = {}
     reasons: list[str] = []
@@ -500,8 +505,9 @@ def run_no_signal_scenario(
         reasons.append(f"max_proc {max_proc_us} us > {sc.max_proc_us:.0f} us")
     if restarts > sc.max_restarts:
         reasons.append(f"false_restarts={restarts} > {sc.max_restarts}")
-    if abs(nco_hz) > sc.max_abs_nco_hz:
-        reasons.append(f"|nco| {abs(nco_hz)} Hz > {sc.max_abs_nco_hz} Hz (no-signal NCO runaway)")
+    nco_drift_hz = nco_hz - expected_nco_hz
+    if abs(nco_drift_hz) > sc.max_abs_nco_hz:
+        reasons.append(f"|nco_drift| {abs(nco_drift_hz)} Hz > {sc.max_abs_nco_hz} Hz (nco={nco_hz}, base={expected_nco_hz})")
 
     return (len(reasons) == 0), metrics, "; ".join(reasons)
 

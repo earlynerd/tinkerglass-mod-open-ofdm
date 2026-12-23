@@ -10,8 +10,8 @@
 #include "l1c/rfic.c"
 #include "l1c/rxdfe.c"
 
-#define BAND4_LO_MIN_KHZ 5470000u
-#define BAND4_LO_MAX_KHZ 5970000u
+#define BAND4_LO_MIN_KHZ 5469500u
+#define BAND4_LO_MAX_KHZ 5970500u
 #define BAND4_RX_MASK 0x0fu
 #define ADC_CLOCK_HZ 247000000u
 #define RXDFE_RESAMPLER_STEP     0x2497b425u /* 27 MSPS from the 247 MHz, /8 path */
@@ -48,16 +48,18 @@ static uint32_t configure(uint32_t center_khz, uint32_t ant_arg, int32_t gain_db
 {
     uint32_t ant_mask   = ant_arg & 0xffffu;
     uint32_t narrow     = (ant_arg & S2_AMT_LITE_CFG_NARROW) ? 1u : 0u;
-    uint32_t lo_off_khz = (ant_arg >> 16) & 0x7fffu;
-    if (lo_off_khz > 500u) return S2_AMT_LITE_BAD_ARGUMENT;
-    uint32_t lo_khz = center_khz + lo_off_khz;
+    /* Bits [30:16] carry a 15-bit two's-complement signed LO offset in kHz (-500..+500). */
+    uint32_t lo_raw     = (ant_arg >> 16) & 0x7fffu;
+    int32_t  lo_off_khz = (lo_raw & 0x4000u) ? (int32_t)(lo_raw | 0xffff8000u) : (int32_t)lo_raw;
+    if (lo_off_khz < -500 || lo_off_khz > 500) return S2_AMT_LITE_BAD_ARGUMENT;
+    uint32_t lo_khz = (uint32_t)((int32_t)center_khz + lo_off_khz);
     if (lo_khz < BAND4_LO_MIN_KHZ || lo_khz > BAND4_LO_MAX_KHZ ||
         ant_mask == 0u || (ant_mask & ~BAND4_RX_MASK) != 0u || gain_db < -15 || gain_db > 45) {
         return S2_AMT_LITE_BAD_ARGUMENT;
     }
     if (!mailbox.calibration_valid) return S2_AMT_LITE_NO_CALIBRATION;
 
-    uint32_t channel = (lo_khz - BAND4_LO_MIN_KHZ) / 1000u;
+    uint32_t channel = (lo_khz >= 5470000u) ? ((lo_khz - 5470000u) / 1000u) : 0u;
 
     /* Band 4 arm at 0x7301a38c. Keep the two shifts separate to match the
      * firmware's independent truncation of the LO and reference terms. */
