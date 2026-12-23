@@ -460,7 +460,7 @@ int s2_radio_tune(int freq_mhz, int band_narrow, int two_ant, int gain_db, int u
             }
         }
         usleep(5000);
-        if (!getenv("OFDM_NO_DCOC") || atoi(getenv("OFDM_NO_DCOC")) == 0) {
+        if (tuned_nco_step == 0u && (!getenv("OFDM_NO_DCOC") || atoi(getenv("OFDM_NO_DCOC")) == 0)) {
             struct s2_usb_rsp drsp;
             if (s2_rpc(g_s2.fd, S2_USB_OP_AMT_LITE, S2_AMT_LITE_CAL_DCOC, ant_mask, 0u, 0u, &drsp, NULL, 0u) == 0 &&
                 drsp.status == 0u) {
@@ -1132,8 +1132,19 @@ int s2_radio_demod_batch(const s2_demod_batch_cfg_t *cfg) {
                     | (cfg->live_fe    ? (1u << 15) : 0u);
         need_init = 0;
         need_relock = 0;
+        int batch_base_khz = 0;
+        if (cfg->live_fe && fabs(cfg->inj_cfo_hz) > 13000.0) {
+            if (fabs(cfg->inj_cfo_hz - 92000.0) <= 12000.0)       batch_base_khz =  92;
+            else if (fabs(cfg->inj_cfo_hz + 92000.0) <= 12000.0)  batch_base_khz = -92;
+            else {
+                long bk = llround(cfg->inj_cfo_hz / 1000.0);
+                if (bk > 127) bk = 127; else if (bk < -127) bk = -127;
+                batch_base_khz = (int)bk;
+            }
+        }
+        uint32_t a3 = ((uint32_t)(uint8_t)(int8_t)batch_base_khz) << 16;
         uint32_t out_bytes = cur_syms * (uint32_t)sizeof(struct s2_ofdm_sym_pkt);
-        if (s2_rpc(fd, S2_USB_OP_DEMOD_BATCH, a0, cur_syms, (1056u << 16) | 24u, 0u,
+        if (s2_rpc(fd, S2_USB_OP_DEMOD_BATCH, a0, cur_syms, (1056u << 16) | 24u, a3,
                    &rsp, pkts, out_bytes) != 0 || rsp.status != 0u) {
             fprintf(stderr, "[demod-batch] DEMOD_BATCH RPC failed at batch %u st=0x%08x\n", batches, rsp.status);
             fail = 1;

@@ -103,8 +103,11 @@ struct s2_auto_fe {
     struct s2_agc_ch agc_a2;
     struct s2_agc_ch agc_a3;
     uint32_t agc_updates;
-    int32_t  nco_init_hz;
-    int32_t  nco_hz;
+    uint32_t fs_hz;          /* ring sample rate: 27,000,000 (wide) or 17,000,000 (narrow) */
+    int32_t  hw_nco_hz;      /* hardware RXDFE d[29] NCO offset (Hz; 0 when DSP NCO handles LO offset) */
+    int32_t  dsp_nco_base_hz;/* expected baseband signal center in SHARERAM before DSP NCO (-lo_off + hw_nco) */
+    int32_t  nco_init_hz;    /* net DC offset (hw_nco_hz - dsp_nco_base_hz = lo_off_hz) */
+    int32_t  nco_hz;         /* net DC offset including tracked CFO (hw_nco_hz - dsp_nco_hz) */
     int32_t  cfo_resid_hz;
     int32_t  cfo_accum;      /* damped integral accumulator (units: Hz * 20) */
     int32_t  slip_total;
@@ -204,17 +207,14 @@ static inline uint32_t s2_abs32(int32_t v)
 }
 
 /*
- * Fast pure-integer atan2(im, re) -> OpenOFDM CP CFO in Hz (range [-13184..+13184 Hz]).
- * Uses rational/polynomial first-octant approximation accurate to < 16 Hz across all 360 deg:
- *   atan(r) / (pi/4) ~= r * (1.2732 - 0.2732 * r)  for r in [0..1]
- *   pi rad = 131072 Q15-octant units = 27,000,000 / (2 * 1024) = 13,183.59 Hz.
+ * Fast pure-integer atan2(im, re) -> OpenOFDM CP CFO in Q4 Hz (1/16 Hz units) for sample rate `fs_hz`.
+ * Subcarrier spacing in Q4 Hz is exact for both 27 MS/s (421,875) and 17 MS/s (265,625) = fs_hz >> 6.
  */
-static inline int32_t s2_atan2_cfo_hz(int64_t re, int64_t im)
+static inline int32_t s2_atan2_cfo_q4_fs(int64_t re, int64_t im, uint32_t fs_hz)
 {
     if (re == 0LL && im == 0LL) return 0;
     uint64_t ax = (re < 0LL) ? (uint64_t)(-re) : (uint64_t)re;
     uint64_t ay = (im < 0LL) ? (uint64_t)(-im) : (uint64_t)im;
-    /* Scale down into 31-bit range so (q << 15) / max never overflows */
     while (ax > 0x0000ffffULL || ay > 0x0000ffffULL) {
         ax >>= 1;
         ay >>= 1;
@@ -224,7 +224,6 @@ static inline int32_t s2_atan2_cfo_hz(int64_t re, int64_t im)
     uint32_t mn = (uint32_t)((ax < ay) ? ax : ay);
     uint32_t mx = (uint32_t)((ax < ay) ? ay : ax);
     uint32_t q  = (mn << 15) / mx; /* 0..32768 */
-    /* octant angle in [0..32768] representing [0..pi/4] */
     uint32_t oct = (uint32_t)(((uint64_t)q * (41720ULL - (((uint64_t)8952ULL * q) >> 15))) >> 15);
     if (oct > 32768u) oct = 32768u;
 
@@ -236,7 +235,25 @@ static inline int32_t s2_atan2_cfo_hz(int64_t re, int64_t im)
     }
     if (im < 0LL) ang = -ang;
 
-    return (int32_t)(((int64_t)ang * 13184LL) >> 17);
+    int32_t half_q4 = (int32_t)((fs_hz ? fs_hz : 27000000u) >> 7); /* (fs/1024 * 16) / 2 */
+    return (int32_t)(((int64_t)ang * (int64_t)half_q4) >> 17);
+}
+
+static inline int32_t s2_atan2_cfo_hz(int64_t re, int64_t im)
+{
+    return s2_atan2_cfo_q4_fs(re, im, 27000000u) >> 4;
+}
+
+/* Unwrap modulo-subcarrier CP CFO estimate relative to known SHARERAM baseband offset `base_hz`
+ * (e.g. +92,000 Hz wide or +58,000 Hz narrow when RFIC LO is offset and RXDFE d[29]=0). */
+static inline int32_t s2_unwrap_cp_cfo_hz(int32_t raw_q4, int32_t base_hz, uint32_t fs_hz)
+{
+    int32_t sc_q4   = (int32_t)((fs_hz ? fs_hz : 27000000u) >> 6);
+    int32_t half_q4 = sc_q4 >> 1;
+    int32_t diff_q4 = raw_q4 - (base_hz << 4);
+    int32_t k = (diff_q4 >= 0) ? ((diff_q4 + half_q4) / sc_q4) : ((diff_q4 - half_q4) / sc_q4);
+    diff_q4 -= k * sc_q4;
+    return diff_q4 >> 4;
 }
 
 /* Verify LK-installed lock-free atomic NCO hook @ 0x7101685c..0x7101686b, or standalone AMT Lite:
@@ -608,8 +625,20 @@ static inline void s2_auto_fe_init(struct s2_auto_fe *fe, uint32_t ant_mask)
     fe->agc_a3.gain_db  = g3;
     fe->agc_a3.lna_high = (g3 >= S2_AGC_LNA_HI_MIN) ? 1u : 0u;
 
-    fe->nco_hz      = s2_auto_nco_read_hz(fe->f_adc_hz);
-    fe->nco_init_hz = fe->nco_hz;
+    fe->hw_nco_hz       = s2_auto_nco_read_hz(fe->f_adc_hz);
+    fe->fs_hz           = 27000000u;
+    fe->dsp_nco_base_hz = 0;
+    if (s2_amt_lite_active()) {
+        const volatile struct s2_amt_lite_mailbox *mb =
+            (const volatile struct s2_amt_lite_mailbox *)(uintptr_t)S2_AMT_LITE_MAILBOX_GLOBAL;
+        if (mb->tune.resampler_step > 0x30000000u) fe->fs_hz = 17000000u;
+        int32_t lo_off_hz = ((int32_t)mb->tune.lo_khz - (int32_t)mb->tune.center_khz) * 1000;
+        if (lo_off_hz >= -500000 && lo_off_hz <= 500000) {
+            fe->dsp_nco_base_hz = fe->hw_nco_hz - lo_off_hz;
+        }
+    }
+    fe->nco_init_hz = fe->hw_nco_hz - fe->dsp_nco_base_hz;
+    fe->nco_hz      = fe->nco_init_hz;
     s2_auto_fe_publish_telem(fe, 0u, 0u, 0u);
 }
 
@@ -1206,7 +1235,8 @@ static int s2_auto_cp_acquire(struct s2_auto_fe *fe, uint32_t ring_base,
             locked = (locked + skip_syms * S2_OFDM_TSYM) & ring_mask;
         }
         *rd_samp = locked;
-        int32_t cfo_est = s2_atan2_cfo_hz(best_re, best_im);
+        int32_t raw_q4  = s2_atan2_cfo_q4_fs(best_re, best_im, fe->fs_hz);
+        int32_t cfo_est = s2_unwrap_cp_cfo_hz(raw_q4, fe->dsp_nco_base_hz, fe->fs_hz);
         fe->cfo_resid_hz = cfo_est;
         if (fe->use_dsp_nco) {
             /* Raw SHARERAM IQ is pre-DSP-NCO -> keep HW RXDFE NCO frozen and record offset for DSP NCO */

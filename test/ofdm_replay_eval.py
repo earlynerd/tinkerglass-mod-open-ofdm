@@ -137,6 +137,18 @@ DEFAULT_SUITE = [
         max_bad_vis=0,
     ),
     Scenario(
+        name="dsp_nco_92k_dc_hole",
+        sec=0.349,  # Zero-seam single pass: LO=-92 kHz (d[29]=0) -> +92 kHz + +3.5 kHz VTX CFO in DSP NCO
+        cfo_hz=+95500.0,
+        drift_hz_s=+2000.0,
+        cp_off=0,
+        max_evm_db=-20.0,
+        min_fps=55.0,
+        max_dl_bad=0,
+        max_nco_rel_err_hz=250.0,
+        max_bad_vis=0,
+    ),
+    Scenario(
         name="endurance_loop_ramp",
         sec=2.10,  # 6x exact 21-frame loops -> +4.5 kHz to +12.9 kHz + 5 seam recoveries
         cfo_hz=+4500.0,

@@ -83,7 +83,13 @@ static uint32_t configure(uint32_t center_khz, uint32_t ant_arg, int32_t gain_db
     tune->gain_db = gain_db;
     tune->pll_integer = divider;
     tune->pll_fraction = frac;
-    tune->nco_step = nco_step(((int32_t)lo_khz - (int32_t)center_khz) * 1000);
+    /* Keep RXDFE NCO at 0 Hz for small LO offsets (|lo_off| <= 150 kHz, e.g. -92/-58 kHz DC-hole
+     * centering): RXDFE's d[29] NCO runs BEFORE HW DCOC, so keeping d[29]=0 lets HW DCOC crush
+     * raw RFIC LO leakage at 0 Hz, and AP's phase-continuous CEVA-XC DSP NCO applies -lo_off_khz
+     * after SHARERAM (moving BOTH the cancelled LO spur and the HW DCOC notch cleanly to K=-3.5!). */
+    int32_t eff_lo_off_khz = (int32_t)lo_khz - (int32_t)center_khz;
+    tune->nco_step = (eff_lo_off_khz >= -150 && eff_lo_off_khz <= 150)
+                   ? 0u : nco_step(eff_lo_off_khz * 1000);
     tune->resampler_step = narrow ? RXDFE_RESAMPLER_STEP_17M : RXDFE_RESAMPLER_STEP;
     tune->lpf_cap = cap;
     tune->pll_words[0] = 0x0700u | (divider & 0xffu);

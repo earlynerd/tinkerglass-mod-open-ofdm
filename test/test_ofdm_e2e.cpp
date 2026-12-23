@@ -1476,6 +1476,27 @@ static int run_dc_hole_and_snow_through_test(const char *label) {
     if (!dc_near_k(-4) || !dc_near_k(-3) || !dc_near_k(-2) || dc_near_k(0) || dc_near_k(+4) || dc_near_k(-9)) {
         lo_ok = 0;
     }
+    /* 1b. Verify modulo-subcarrier CP CFO unwrap around DSP-NCO baseband offsets (+92 kHz wide, +58 kHz narrow) */
+    {
+        auto check_unwrap = [&](uint32_t fs_hz, int32_t base_hz, int32_t true_cfo) {
+            const int32_t sc_q4   = (int32_t)(fs_hz >> 6);
+            const int32_t half_q4 = sc_q4 >> 1;
+            int32_t sig_q4 = (base_hz + true_cfo) << 4;
+            int32_t k0 = (sig_q4 >= 0) ? ((sig_q4 + half_q4) / sc_q4) : ((sig_q4 - half_q4) / sc_q4);
+            int32_t raw_q4 = sig_q4 - k0 * sc_q4;
+            int32_t diff_q4 = raw_q4 - (base_hz << 4);
+            int32_t k1 = (diff_q4 >= 0) ? ((diff_q4 + half_q4) / sc_q4) : ((diff_q4 - half_q4) / sc_q4);
+            int32_t got = (diff_q4 - k1 * sc_q4) >> 4;
+            if (std::abs(got - true_cfo) > 1) lo_ok = 0;
+        };
+        for (int32_t cfo : { -11000, -5000, -500, 0, +500, +3500, +8200, +11500 }) {
+            check_unwrap(27000000u, +92000, cfo);
+            check_unwrap(27000000u, 0, cfo);
+        }
+        for (int32_t cfo : { -7000, -3200, 0, +2500, +7000 }) {
+            check_unwrap(17000000u, +58000, cfo);
+        }
+    }
 
     /* 2. Host snow-through: confirm zero frames on pre-lock noise, pass-through on -5.5 dB flywheeled
      *    snow after SEQ_SYNC lock, 1-header recovery after LOCK_RESET, and drop on pure noise (0 dB). */

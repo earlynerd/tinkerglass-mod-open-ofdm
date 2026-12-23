@@ -430,8 +430,9 @@ static inline void s2_demod_moved(int32_t d)
     g_dem_acc += d;
 }
 
-/* Phase-continuous CEVA-XC DSP complex NCO state (0.0625 Hz resolution, +-100 kHz range, 0 HW resets!) */
-static int32_t                 g_dsp_nco_hz_q4;       /* mixer freq in 1/16 Hz (+f mixes by exp(-j*2pi*f*n/27M)) */
+/* Phase-continuous CEVA-XC DSP complex NCO state (0.0625 Hz resolution, +-200 kHz range, 0 HW resets!) */
+static int32_t                 g_dsp_nco_hz_q4;       /* mixer freq in 1/16 Hz (+f mixes by exp(-j*2pi*f*n/fs)) */
+static uint32_t                g_dsp_nco_fs_hz;       /* ring sample rate (27 MHz wide or 17 MHz narrow) */
 static uint32_t                g_dsp_nco_step;        /* Q0.32 turns/sample */
 static uint32_t                g_dsp_nco_phase;       /* Q0.32 continuous phase accumulator */
 static uint32_t                g_dsp_nco_step16_q15;  /* cached Q15 exp(-j*16*dphi) */
@@ -541,6 +542,7 @@ static inline uint32_t s2_q15_phasor_sc(float ang, float scale)
 static inline void s2_dsp_nco_reset(void)
 {
     g_dsp_nco_hz_q4      = 0;
+    g_dsp_nco_fs_hz      = 27000000u;
     g_dsp_nco_step       = 0u;
     g_dsp_nco_phase      = 0u;
     g_dsp_nco_step16_q15 = 0x00007fffu;
@@ -549,16 +551,17 @@ static inline void s2_dsp_nco_reset(void)
 
 static inline void s2_dsp_nco_set_hz_q4(int32_t hz_q4)
 {
-    if (hz_q4 >  1600000) hz_q4 =  1600000; /* +100 kHz */
-    if (hz_q4 < -1600000) hz_q4 = -1600000; /* -100 kHz */
+    if (hz_q4 >  3200000) hz_q4 =  3200000; /* +200 kHz (covers -92 kHz DC-hole shift + +-100 kHz CFO) */
+    if (hz_q4 < -3200000) hz_q4 = -3200000; /* -200 kHz */
     g_dsp_nco_hz_q4 = hz_q4;
     if (hz_q4 == 0) {
         g_dsp_nco_step = 0u;
     } else {
+        int64_t fs = (int64_t)(g_dsp_nco_fs_hz ? g_dsp_nco_fs_hz : 27000000u);
         int64_t num = ((int64_t)hz_q4) << 28;
-        int64_t half = 13500000LL;
-        int64_t st = (num >= 0LL) ? s2_sdiv64(num + half, 27000000LL)
-                                  : s2_sdiv64(num - half, 27000000LL);
+        int64_t half = fs >> 1;
+        int64_t st = (num >= 0LL) ? s2_sdiv64(num + half, fs)
+                                  : s2_sdiv64(num - half, fs);
         g_dsp_nco_step = (uint32_t)(int32_t)st;
     }
 }
@@ -1122,7 +1125,8 @@ static int s2_demod_ap_process_bank(uint32_t b, uint32_t ants, int allow_sync_wa
             uint32_t w_bytes   = (ants == 4u) ? 16384u : 8192u;
             int rebake = ((rflags & S2_CP_MRC_REQ_BUILD) == 0u) ? 1 : 0;
             {
-                float f_dc = (float)g_ap_csi_nco_hz * (1024.0f / 27000000.0f);
+                float fs_f = (float)(g_dsp_nco_fs_hz ? g_dsp_nco_fs_hz : 27000000u);
+                float f_dc = (float)g_ap_csi_nco_hz * (1024.0f / fs_f);
                 float k_dc = f_dc - 1.0f - (float)g_ap_mrc_fb.sh;
                 while (k_dc >=  512.0f) k_dc -= 1024.0f;
                 while (k_dc <  -512.0f) k_dc += 1024.0f;
@@ -2494,8 +2498,10 @@ static void handle_usb_cmd(const struct s2_usb_cmd *c)
             if (do_live_fe && n_syms >= 16u && !do_wrap_test) {
                 int64_t on_r = 0LL, on_i = 0LL;
                 s2_batch_cp_corr(ring_base, fmt_4x8b, cp_aw, 0, &on_r, &on_i);
-                int32_t cfo_est = s2_atan2_cfo_hz(on_r, on_i);
-                s2_dsp_nco_set_hz_q4(cfo_est << 4);
+                int32_t base_hz = (int32_t)(int8_t)((c->a3 >> 16) & 0xffu) * 1000;
+                int32_t raw_q4  = s2_atan2_cfo_q4_fs(on_r, on_i, 27000000u);
+                int32_t cfo_est = s2_unwrap_cp_cfo_hz(raw_q4, base_hz, 27000000u);
+                s2_dsp_nco_set_hz_q4((base_hz + cfo_est) << 4);
             }
         } else if (do_relock) {
             s2_ofdm_demod_relock(&g_ofdm_dem);
@@ -2503,9 +2509,11 @@ static void handle_usb_cmd(const struct s2_usb_cmd *c)
             if (do_live_fe && n_syms >= 16u && !do_wrap_test) {
                 int64_t on_r = 0LL, on_i = 0LL;
                 s2_batch_cp_corr(ring_base, fmt_4x8b, cp_aw, 0, &on_r, &on_i);
-                int32_t cfo_est = s2_atan2_cfo_hz(on_r, on_i);
+                int32_t base_hz = (int32_t)(int8_t)((c->a3 >> 16) & 0xffu) * 1000;
+                int32_t raw_q4  = s2_atan2_cfo_q4_fs(on_r, on_i, 27000000u);
+                int32_t cfo_est = s2_unwrap_cp_cfo_hz(raw_q4, base_hz, 27000000u);
                 g_dsp_nco_phase = 0u;
-                s2_dsp_nco_set_hz_q4(cfo_est << 4);
+                s2_dsp_nco_set_hz_q4((base_hz + cfo_est) << 4);
             }
         }
         if (c->a3 & 0x100u) {
@@ -2841,6 +2849,10 @@ static void handle_usb_cmd(const struct s2_usb_cmd *c)
             fe.agc_peaks    = agc_peaks;
             fe.gain_hold    = hold;
             fe.gain_hold_db = hold_db;
+            g_dsp_nco_fs_hz = fe.fs_hz;
+            if (fe.dsp_nco_base_hz != 0) {
+                s2_dsp_nco_set_hz_q4(fe.dsp_nco_base_hz << 4);
+            }
             if (hold) {
                 fe.agc_a0.gain_db = fe.agc_a1.gain_db = fe.agc_a2.gain_db = fe.agc_a3.gain_db = hold_db;
                 fe.agc_a0.lna_high = fe.agc_a1.lna_high = fe.agc_a2.lna_high = fe.agc_a3.lna_high =
@@ -2936,7 +2948,7 @@ static void handle_usb_cmd(const struct s2_usb_cmd *c)
                     if (((wr_s - rd_samp) & ring_mask) >= 18u * S2_OFDM_TSYM) {
                         cm7_dsb();
                         if (s2_auto_cp_acquire(&fe, rx_ring_base, ring_mask, rd_samp, &rd_samp, wr_s)) {
-                            s2_dsp_nco_set_hz_q4((fe.nco_init_hz - fe.nco_hz) << 4);
+                            s2_dsp_nco_set_hz_q4((fe.hw_nco_hz - fe.nco_hz) << 4);
                         }
                         break;
                     }
@@ -3238,7 +3250,7 @@ static void handle_usb_cmd(const struct s2_usb_cmd *c)
                         if (dq4 == 0) dq4 = (cfo > 0.0f) ? 1 : -1;
                         s2_dsp_nco_set_hz_q4(g_dsp_nco_hz_q4 + dq4);
                     }
-                    fe.nco_hz       = fe.nco_init_hz - (g_dsp_nco_hz_q4 >> 4);
+                    fe.nco_hz       = fe.hw_nco_hz - (g_dsp_nco_hz_q4 >> 4);
                     fe.cfo_resid_hz = (int32_t)cfo;
                 }
                 /* Stage D0.4 MOVE_MAX = 6.0 gap guard: large post-gap timing jump forces immediate CP re-anchor */
@@ -3339,7 +3351,7 @@ static void handle_usb_cmd(const struct s2_usb_cmd *c)
                             kp.pending      = 0u;
                             ck_restarted    = 1;
                             g_dsp_nco_phase = 0u;
-                            s2_dsp_nco_set_hz_q4((fe.nco_init_hz - fe.nco_hz) << 4);
+                            s2_dsp_nco_set_hz_q4((fe.hw_nco_hz - fe.nco_hz) << 4);
                             s2_demod_bank_clear(0u);
                             s2_demod_bank_clear(1u);
                             g_ofdm_dem.need_lock_flag = 1u;
