@@ -137,3 +137,11 @@
   - Full `test/ofdm_replay_eval.py` (**7/7 OVERALL: PASS**): 5/5 IQ replay scenarios (`-21.68..-21.72 dB`, `0` bad_vis), `nosig_4ant_soak` (20 s R5: **`RT=99.7%`, `OVR=0`, `RDROP=0`, `AVG=868 µs`, `MAX=1,013 µs`, `NCO_HZ=-92000`, `SKIPS=0`, `RST=0`**), `nosig_4ant_noskip` (6 s: **`RT=99.1%`, `OVR=0`, `NCO_HZ=-92000`, `RST=0`**). Stock O4 restored cleanly.
     - `nosig_4ant_noskip` (6.0 s R5 4-ant, `skip_ahead=0, catchup=0`): **`RT=99.2%`, `OVR=0`, `RDROP=0`, `AVG=981 µs`, `MAX=1,003 µs`, `CP=958 µs`, `NCO_HZ=+0`, `SKIPS=0`, `RST=0`**.
   - Restored Goggles 3 cleanly to `stock` O4 mode.
+
+## 2026-12-24 — Door 2 (`0x52110000`) latchup (`+0x1c=0x08`) after repeated stop/start cycles
+
+- **Observation:** During live Goggles 3 testing of the Door 2 4-ant planar 16-bit backport, after 8 successful `live-eval` stop/start runs (`4s`, `2s`, and 6 fixed-gain runs), Door 2 stopped advancing (`0x521100e4` frozen at `0x1a845890`, `0x5211001c=0x08`, `0x52110020=0`, `0x521100d0=0`), causing `CAL_DCOC` timeout and `DEMOD_STREAM start failed st=0xe0000008`, while `OFDM_NO_DOOR2=1` (`DUMP_DMA`) still functioned immediately.
+- **Root cause:** `hook/l1c/rxdfe.c:623-639` (`s2_amt_lite_rxdfe_stop()`) called `door2_stop()` (`+0xd0=0, +0x24=0, +0xd8=1, +0xdc=1`) *before* disabling (`lane+0xa0=0`) and hardware-resetting (`MDM_RST+0xf0=0x1e`) the 4 RXDFE lanes, cutting Door 2 off while RXDFE was still streaming 432 MB/s bursts into it. When that race landed mid-burst, Door 2 latched error bit `+0x1c=0x08` across subsequent re-arms.
+- **Fix:** Reordered `s2_amt_lite_rxdfe_stop()` in `hook/l1c/rxdfe.c` to halt all 4 RXDFE lanes (`lane+0xa0=0`) and pulse RXDFE/DUMP_DMA resets (`MDM_RST+0xf0/+0xf4=0x1e`, `+0x120/+0x124=3`) first, then execute `door2_stop()` and W1C `DOOR2+0x18=0x0f`. Verified 12/12 consecutive stop/start cycles (`+45..-33 dB`), `Door 2 <-> 8-bit <-> 2-ant` mode switches, and a 10 s 4-ant Door 2 soak (`ap_ovr=0`, `rdrop=0`, `ap_avg=1170 us`, `max=1181 us`).
+- **Class:** dma-stop-order-race
+- **Recently-touched?** yes

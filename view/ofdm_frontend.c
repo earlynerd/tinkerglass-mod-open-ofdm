@@ -695,7 +695,8 @@ void ofdm_frontend_push_s2_pkt(ofdm_frontend_t *fe, uint32_t sym_idx, uint8_t ph
         if (fe->seq_not >= 4) fe->seq_left = 0;
         if (fe->seq_left > 0) picture = !(is_fill || is_sync);
     }
-    const double err = (double)evm_q15 / 32768.0;
+    const int weightless = (!good && !(flags & 32u) && evm_q15 == 0u);
+    const double err = weightless ? 2.0 : ((double)evm_q15 / 32768.0);
     if (picture && good) {
         const double div = fe->frame_sched ? 256.0 : 64.0;
         fe->evm_acc = fe->evm_acc >= 0.0 ? fe->evm_acc + (err - fe->evm_acc) / div : err;

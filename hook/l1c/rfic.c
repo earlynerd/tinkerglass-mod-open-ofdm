@@ -362,6 +362,37 @@ static uint32_t g_port_rc_valid;
 static int8_t g_rx_gain_trim[4];
 static uint8_t g_dcoc_cal[4][4];
 static uint32_t g_dcoc_valid_mask;
+static uint32_t g_fem_active_mask;
+static uint8_t g_fem_lna_on[4];
+
+/* Stock Goggles 3 Band 4 (5.8 GHz) FEM Bank 1 (0x5200c814) GPIO patterns from l1c_bllk.bin
+ * @ 0x710142c4 + DTCM 0x20000130..0x2000018f + antenna-to-RFIC map 0x20000598..0x200005d4:
+ *   ANT0 (RFIC0 ch0, lane 0, chain 2): LNA ON = 0x01 (pin  8), BYPASS = 0x00
+ *   ANT1 (RFIC0 ch1, lane 1, chain 3): LNA ON = 0x02 (pin  9), BYPASS = 0x00
+ *   ANT2 (RFIC1 ch0, lane 2, chain 0): LNA ON = 0x08 (pin 11), BYPASS = 0x18 (pins 11+12)
+ *   ANT3 (RFIC1 ch1, lane 3, chain 1): LNA ON = 0x40 (pin 14), BYPASS = 0xc0 (pins 14+15)
+ * All 4 ON = 0x4b (0x294b0001); 2-ant ANT2+3 ON = 0x48 (0x29480001); all 4 bypassed = 0xd8. */
+uint32_t s2_amt_lite_rf_fem_b1(void)
+{
+    static const uint8_t k_fem_on[4]  = { 0x01u, 0x02u, 0x08u, 0x40u };
+    static const uint8_t k_fem_byp[4] = { 0x00u, 0x00u, 0x18u, 0xc0u };
+    uint32_t b1 = 0u;
+    for (uint32_t a = 0u; a < 4u; a++) {
+        if (g_fem_active_mask & (1u << a)) {
+            b1 |= g_fem_lna_on[a] ? (uint32_t)k_fem_on[a] : (uint32_t)k_fem_byp[a];
+        }
+    }
+    return b1;
+}
+
+/* Update per-antenna external FEM LNA state with 10 dB hysteresis (bypass <= -1 dB, ON >= +9 dB). */
+static int rfic_update_fem_lna(uint32_t ant, int32_t gain_db)
+{
+    uint8_t prev = g_fem_lna_on[ant];
+    if (prev && gain_db <= -1)       g_fem_lna_on[ant] = 0u;
+    else if (!prev && gain_db >= 9)  g_fem_lna_on[ant] = 1u;
+    return (g_fem_lna_on[ant] != prev) ? 1 : 0;
+}
 
 void s2_amt_lite_rf_set_port_rc(uint32_t port, uint32_t rc_code)
 {
@@ -414,11 +445,13 @@ enum s2_amt_lite_status s2_amt_lite_measure_rc(uint32_t port, uint32_t *rc_code)
     return S2_AMT_LITE_OK;
 }
 
-static uint8_t gain_db_to_rfic_idx(int32_t gain_db, int32_t trim_steps)
+static uint8_t gain_db_to_rfic_idx(int32_t gain_db, int32_t trim_steps, int fem_lna_on)
 {
-    /* Live-verified Band 4 RFIC1 gain register table (0x73002e34..0x73002ee0, 44 monotonic steps
-     * across -15..+45 dB: bits[7:5] select 5 LNA/RF gain stages 0x00..0x80, bits[4:0] attenuation).
-     * LNA low->high transition (0x06 -> 0x28) occurs at idx 16->17 (+8 -> +9 dB), matching s2_auto_fe.h. */
+    /* Band 4 RX gain table (stock l1c_l1c2.bin @ 0x730359a4..0x73035a7c: 44 x 2 dB steps;
+     * bits[7:5] select 5 internal RFIC gain stages 0x00..0x80, bits[4:0] attenuation).
+     * Internal RFIC stage 0->1 (0x06 -> 0x28) occurs at idx 16->17 (+13 -> +11 dB with FEM ON).
+     * When external FEM LNA is bypassed (fem_lna_on == 0), stock shifts base from 45 to 27 (+18 dB
+     * RFIC compensation), extending monotonic total RX gain down to -33 dB (idx 30). */
     static const uint8_t k_band4_gain[44] = {
         0x16u, 0x15u, 0x14u, 0x13u, 0x12u, 0x11u, 0x10u, 0x0fu,
         0x0eu, 0x0du, 0x0cu, 0x0bu, 0x0au, 0x09u, 0x08u, 0x07u, 0x06u,
@@ -430,8 +463,9 @@ static uint8_t gain_db_to_rfic_idx(int32_t gain_db, int32_t trim_steps)
     };
     if (gain_db < -41) gain_db = -41;
     if (gain_db >  45) gain_db =  45;
+    int32_t base_db = fem_lna_on ? 45 : 27;
     /* Live-verified 2.0 dB/step Band 4 table + stock amt.bin per-antenna flatness trim (0x73035a36). */
-    int32_t idx = (45 - gain_db) / 2 + trim_steps;
+    int32_t idx = (base_db - gain_db) / 2 + trim_steps;
     if (idx < 0)  idx = 0;
     if (idx > 43) idx = 43;
     return k_band4_gain[(uint32_t)idx];
@@ -608,9 +642,11 @@ static enum s2_amt_lite_status rfic_start_port(uint32_t port, uint32_t pair_mask
         }
     }
 
-    /* 3. Apply initial RX gain (with per-antenna factory AMT trim) & RX-ON latch strobes */
-    uint8_t ge = gain_db_to_rfic_idx(tune->gain_db, (int32_t)g_rx_gain_trim[port * 2u + 0u]);
-    uint8_t go = gain_db_to_rfic_idx(tune->gain_db, (int32_t)g_rx_gain_trim[port * 2u + 1u]);
+    /* 3. Apply initial RX gain (with per-antenna factory AMT trim & FEM LNA state) & RX-ON latch strobes */
+    uint32_t ae = port * 2u + 0u;
+    uint32_t ao = port * 2u + 1u;
+    uint8_t ge = gain_db_to_rfic_idx(tune->gain_db, (int32_t)g_rx_gain_trim[ae], (int)g_fem_lna_on[ae]);
+    uint8_t go = gain_db_to_rfic_idx(tune->gain_db, (int32_t)g_rx_gain_trim[ao], (int)g_fem_lna_on[ao]);
     if (pair_mask & 0x01u) {
         if (!spi_write(&spi, 0x25u, ge) ||
             !spi_write(&spi, 0x20u, 0x01u) ||
@@ -679,19 +715,18 @@ enum s2_amt_lite_status s2_amt_lite_rf_start(const volatile struct s2_amt_lite_t
     uint32_t mask = tune->ant_mask & 0x0fu;
     if (mask == 0u) return S2_AMT_LITE_BAD_ARGUMENT;
 
-    /* Enable Band 4 external 5.8 GHz FEM RX LNAs in full high-gain mode:
-     *   - Bank 1 (0x5200c814): ANT0=0x10, ANT1=0x80, ANT2=0x08, ANT3=0x40
-     *     (live-verified from stock 5.8 GHz timed buffer: 2-ant=0x2948, 4-ant=0x29d8).
-     *   - Bank 2 (0x5200c818): ANT0/1 switch=0x02, ANT2/3 switch=0x01 (4-ant=0x2103);
-     *     pins 18 & 20 (0x14) stay 0 so 5.8 GHz FEMs remain in full RX LNA high-gain. */
-    uint32_t fem_rx_b1 = 0u;
-    uint32_t fem_rx_b2 = 0u;
-    if (mask & 0x01u) fem_rx_b1 |= 0x10u;
-    if (mask & 0x02u) fem_rx_b1 |= 0x80u;
-    if (mask & 0x04u) fem_rx_b1 |= 0x08u;
-    if (mask & 0x08u) fem_rx_b1 |= 0x40u;
-    if (mask & 0x03u) fem_rx_b2 |= 0x02u;
-    if (mask & 0x0cu) fem_rx_b2 |= 0x01u;
+    /* Enable Band 4 external 5.8 GHz FEM RX LNAs & fold-out antenna switches (stock G3 l1c_bllk.bin):
+     *   - Bank 1 (0x5200c814): ANT0=0x01, ANT1=0x02, ANT2=0x08, ANT3=0x40 when LNA ON (4-ant=0x4b,
+     *     2-ant=0x48); bypass patterns ANT0/1=0x00, ANT2=0x18, ANT3=0xc0 (all bypassed=0xd8).
+     *   - Bank 2 (0x5200c818): stock DTCM 0x20000628/0x20000630 state 0 (both fold-out antennas)
+     *     sets pin 16 = 0 (left fold-out) and pin 17 = 1 (right fold-out) -> 0x02;
+     *     pins 18 & 20 (0x14) stay 0 (strictly RX-only). */
+    g_fem_active_mask = mask;
+    for (uint32_t a = 0u; a < 4u; a++) {
+        g_fem_lna_on[a] = (tune->gain_db >= 0) ? 1u : 0u;
+    }
+    uint32_t fem_rx_b1 = s2_amt_lite_rf_fem_b1();
+    uint32_t fem_rx_b2 = 0x02u;
     rfic_init_iomux();
     S2_REG32(0x5200c868u) = 0u;
     S2_REG32(0x5200c86cu) = 0u;
@@ -719,18 +754,27 @@ static enum s2_amt_lite_status rfic_port_set_gain(uint32_t port, uint32_t pair_m
                                                   int32_t gain_even_db, int32_t gain_odd_db)
 {
     struct spi_port spi = init_port(port);
+    int fem_changed = 0;
+    uint32_t ae = port * 2u + 0u;
+    uint32_t ao = port * 2u + 1u;
+    if (pair_mask & 0x01u) fem_changed |= rfic_update_fem_lna(ae, gain_even_db);
+    if (pair_mask & 0x02u) fem_changed |= rfic_update_fem_lna(ao, gain_odd_db);
     if (!spi_write(&spi, 0x7cu, 0x00u)) return S2_AMT_LITE_TIMEOUT;
     if (pair_mask & 0x01u) {
-        uint8_t ge = gain_db_to_rfic_idx(gain_even_db, (int32_t)g_rx_gain_trim[port * 2u + 0u]);
+        uint8_t ge = gain_db_to_rfic_idx(gain_even_db, (int32_t)g_rx_gain_trim[ae], (int)g_fem_lna_on[ae]);
         if (!spi_write(&spi, 0x25u, ge) ||
             !spi_write(&spi, 0x21u, 0x7du) ||
             !spi_write(&spi, 0x21u, 0x7cu)) return S2_AMT_LITE_TIMEOUT;
     }
     if (pair_mask & 0x02u) {
-        uint8_t go = gain_db_to_rfic_idx(gain_odd_db, (int32_t)g_rx_gain_trim[port * 2u + 1u]);
+        uint8_t go = gain_db_to_rfic_idx(gain_odd_db, (int32_t)g_rx_gain_trim[ao], (int)g_fem_lna_on[ao]);
         if (!spi_write(&spi, 0x2du, go) ||
             !spi_write(&spi, 0x29u, 0x7du) ||
             !spi_write(&spi, 0x29u, 0x7cu)) return S2_AMT_LITE_TIMEOUT;
+    }
+    if (fem_changed) {
+        S2_REG32(0x5200c814u) = s2_amt_lite_rf_fem_b1();
+        cm7_dsb();
     }
     return S2_AMT_LITE_OK;
 }

@@ -6,8 +6,8 @@
 #define S2_BUILD_REPO   "earlynerd/tinkerglass-mod-open-ofdm"
 #define S2_BUILD_VER    "0.1.0"
 #define S2_BUILD_BRANCH "phase-d/4ant-mrc-preflight"
-#define S2_BUILD_GIT    "71618ce"
-#define S2_BUILD_SRC    "7eb0e173"
+#define S2_BUILD_GIT    "240c444"
+#define S2_BUILD_SRC    "e8913b71"
 #define S2_BUILD_ID     S2_BUILD_REPO "@" S2_BUILD_GIT " src=" S2_BUILD_SRC " (" S2_BUILD_BRANCH " v" S2_BUILD_VER ")"
 
 #endif /* S2_BUILD_INFO_H */

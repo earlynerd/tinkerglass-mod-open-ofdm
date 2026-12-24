@@ -25,6 +25,7 @@ static const char g_l1c_build_tag[] = "S2BUILD:" S2_BUILD_ID;
 
 __attribute__((section(".mailbox")))
 static volatile struct s2_amt_lite_mailbox mailbox;
+static uint32_t g_cfg_no_door2; /* 0 = Door 2 enabled by default in 4-ant mode (zero-init for .bss!) */
 
 static void clear_bytes(volatile uint8_t *data, size_t size)
 {
@@ -50,18 +51,20 @@ static uint32_t nco_step(int32_t offset_hz)
 
 static uint32_t configure(uint32_t center_khz, uint32_t ant_arg, int32_t gain_db)
 {
-    uint32_t ant_mask   = ant_arg & 0xffffu;
+    uint32_t ant_mask   = ant_arg & 0x0fu;
     uint32_t narrow     = (ant_arg & S2_AMT_LITE_CFG_NARROW) ? 1u : 0u;
+    uint32_t no_d2      = (ant_arg & S2_AMT_LITE_CFG_NO_DOOR2) ? 1u : 0u;
     /* Bits [30:16] carry a 15-bit two's-complement signed LO offset in kHz (-500..+500). */
     uint32_t lo_raw     = (ant_arg >> 16) & 0x7fffu;
     int32_t  lo_off_khz = (lo_raw & 0x4000u) ? (int32_t)(lo_raw | 0xffff8000u) : (int32_t)lo_raw;
     if (lo_off_khz < -500 || lo_off_khz > 500) return S2_AMT_LITE_BAD_ARGUMENT;
     uint32_t lo_khz = (uint32_t)((int32_t)center_khz + lo_off_khz);
     if (lo_khz < BAND4_LO_MIN_KHZ || lo_khz > BAND4_LO_MAX_KHZ ||
-        ant_mask == 0u || (ant_mask & ~BAND4_RX_MASK) != 0u || gain_db < -15 || gain_db > 45) {
+        ant_mask == 0u || (ant_arg & 0x0000fef0u) != 0u || gain_db < -33 || gain_db > 45) {
         return S2_AMT_LITE_BAD_ARGUMENT;
     }
     if (!mailbox.calibration_valid) return S2_AMT_LITE_NO_CALIBRATION;
+    g_cfg_no_door2 = no_d2;
 
     uint32_t channel = (lo_khz >= 5470000u) ? ((lo_khz - 5470000u) / 1000u) : 0u;
 
@@ -113,6 +116,11 @@ static uint32_t configure(uint32_t center_khz, uint32_t ant_arg, int32_t gain_db
 static void discard_tune(void)
 {
     clear_bytes((volatile uint8_t *)&mailbox.tune, sizeof(mailbox.tune));
+    mailbox.door2_en          = 0u;
+    mailbox.door2_ring_base   = 0u;
+    mailbox.door2_lane_stride = 0u;
+    mailbox.door2_ring_words  = 0u;
+    mailbox.door2_wr0         = 0u;
     mailbox.state = S2_AMT_LITE_IDLE;
 }
 
@@ -219,11 +227,18 @@ static uint32_t dispatch(uint32_t op, uint32_t a0, uint32_t a1, uint32_t a2)
         mailbox.rf_reg_check = rf_chk;
         if (st != S2_AMT_LITE_OK) return st;
         st = s2_amt_lite_rxdfe_start(mailbox.tune.ant_mask, mailbox.tune.nco_step,
-                                     mailbox.tune.resampler_step);
+                                     mailbox.tune.resampler_step, g_cfg_no_door2 ? 0u : 1u);
         if (st != S2_AMT_LITE_OK) {
             s2_amt_lite_rf_stop(mailbox.tune.ant_mask);
             return st;
         }
+        uint32_t d2_base = 0u, d2_stride = 0u, d2_words = 0u, d2_wr0 = 0u;
+        mailbox.door2_en          = s2_amt_lite_rxdfe_door2_info(&d2_base, &d2_stride, &d2_words, &d2_wr0);
+        mailbox.door2_ring_base   = d2_base;
+        mailbox.door2_lane_stride = d2_stride;
+        mailbox.door2_ring_words  = d2_words;
+        mailbox.door2_wr0         = d2_wr0;
+        cm7_dmb();
         mailbox.state = S2_AMT_LITE_RUNNING;
         return S2_AMT_LITE_OK;
     }

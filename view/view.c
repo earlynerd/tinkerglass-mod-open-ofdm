@@ -188,7 +188,7 @@ static int      g_hud_evm10;
 static int      g_hud_ch_idx = -1;
 static uint32_t g_hud_ant_pwr[4];
 static uint32_t g_hud_ant_pkt[4]; /* packed S2_OFDM_PKT_TELEM words (0=R0, 1=R1, 2=A2, 3=A3) */
-static int      g_hud_ant_fmt8;   /* 1 in 4-ant 8-bit packed mode (rms scaled x56 vs x3 in 16-bit) */
+static int      g_hud_ant_fmt8;   /* 1 in 4-ant 8-bit packed mode (d[34] s=2 -> 1/4 of 12-bit: x12 vs x3) */
 
 static void hud_reset_ant_telem(int fmt8) {
     __atomic_store_n(&g_hud_ant_fmt8, fmt8 ? 1 : 0, __ATOMIC_RELAXED);
@@ -202,7 +202,7 @@ static inline void hud_ingest_pkt_telem(uint32_t reserved) {
 }
 
 static int hud_ant_dbm_from_rms(uint32_t rms, int gain_db, int fmt8) {
-    const uint32_t eq_pk = fmt8 ? (rms * 56u) : (rms * 3u);
+    const uint32_t eq_pk = fmt8 ? (rms * 12u) : (rms * 3u);
     return est_dbm(eq_pk, gain_db);
 }
 static int      g_show_osd = 1;
@@ -990,6 +990,7 @@ static int run_live_s2(int freq_mhz, int band_sel, int use_nco, int gain_db, int
             usleep(2000000);
             break;
         }
+        hud_reset_ant_telem(ant_mode == 4 && !s2_radio_is_door2());
 
         ofdm_frontend_t *fe = ofdm_frontend_create(band);
         if (!fe) { s2_radio_stop(); break; }
@@ -1121,7 +1122,7 @@ static int run_live_s2(int freq_mhz, int band_sel, int use_nco, int gain_db, int
                     unsigned cmask = 0u;
                     char *ap = antbuf;
                     size_t arem = sizeof antbuf;
-                    const int fmt8 = (ant_mode == 4);
+                    const int fmt8 = (ant_mode == 4 && !s2_radio_is_door2());
                     for (int a = 0; a < 4; a++) {
                         uint32_t tw = __atomic_load_n(&g_hud_ant_pkt[a], __ATOMIC_RELAXED);
                         uint32_t act = 0u, clp = 0u, sh = 0u, rms = 0u;
@@ -1461,7 +1462,7 @@ static int run_live_eval_s2(int freq_mhz, ofdm_band_t band, int two_ant, int gai
             (unsigned long long)ectx.replaced, st.locked, st.mode ? st.mode->name : "?", st.evm_db,
             (unsigned long long)osd->packets, (unsigned long long)osd->bad);
     if (telem_tagged > 0u) {
-        const int fmt8 = (two_ant == 4);
+        const int fmt8 = (two_ant == 4 && !s2_radio_is_door2());
         fprintf(stderr, "[live-eval] pkt_telem (tagged=%llu/%llu):",
                 (unsigned long long)telem_tagged, (unsigned long long)syms);
         for (int a = 0; a < 4; a++) {

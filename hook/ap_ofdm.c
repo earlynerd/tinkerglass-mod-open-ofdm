@@ -191,12 +191,16 @@ static inline int dsp_rpc_usb4(volatile struct s2_dsp_rpc_mbox *mb, uint32_t op,
 #define DEM_DMEM_GTBL_FAST   0x0002a280u /* 1024 B: 4 x 64-bin pre-MRC fast gather tables (stride 0x100) */
 #define DEM_DMEM_GTBL_POST   0x0002a680u /* 368 B : 68-bin post-MRC gather table */
 #define DEM_DMEM_GTBL_TOTAL  0x00000800u /*  2 KiB: total gather table block */
-#define DEM_DMEM_BATCH       0x0002a800u /* 1792 B: cmds[64](+0x000), mrc_p(+0x500), rot_p(+0x580), nco(+0x600), dc(+0x680) */
-#define DEM_DMEM_BATCH_MRC   (DEM_DMEM_BATCH + 0x500u)
-#define DEM_DMEM_BATCH_ROT   (DEM_DMEM_BATCH + 0x580u)
-#define DEM_DMEM_BATCH_NCO   (DEM_DMEM_BATCH + 0x600u) /* 128 B: vbase0 (+0x00) + vbase1 (+0x40) */
-#define DEM_DMEM_BATCH_DC    (DEM_DMEM_BATCH + 0x680u) /* 128 B: dc02 (+0x00) + dc13 (+0x40) for UNPACK_4ANT */
-#define DEM_DMEM_BATCH_SZ    0x00000700u
+#define DEM_BATCH_OFF_MRC    0x00000700u /* 128 B: 4 x mrc_p (after up to 89 cmds @ +0x000..+0x6ff) */
+#define DEM_BATCH_OFF_ROT    0x00000780u /* 128 B: 4 x rot_p */
+#define DEM_BATCH_OFF_NCO    0x00000800u /* 128 B: vbase0 (+0x00) + vbase1 (+0x40) */
+#define DEM_BATCH_OFF_DC     0x00000880u /* 128 B: dc02 (+0x00) + dc13 (+0x40) for UNPACK_4ANT / ZIP_4ANT */
+#define DEM_DMEM_BATCH       0x0002a800u /* 2304 B: cmds[89](+0x000), mrc(+0x700), rot(+0x780), nco(+0x800), dc(+0x880) */
+#define DEM_DMEM_BATCH_MRC   (DEM_DMEM_BATCH + DEM_BATCH_OFF_MRC)
+#define DEM_DMEM_BATCH_ROT   (DEM_DMEM_BATCH + DEM_BATCH_OFF_ROT)
+#define DEM_DMEM_BATCH_NCO   (DEM_DMEM_BATCH + DEM_BATCH_OFF_NCO)
+#define DEM_DMEM_BATCH_DC    (DEM_DMEM_BATCH + DEM_BATCH_OFF_DC)
+#define DEM_DMEM_BATCH_SZ    0x00000900u
 #define DEM_DMEM_SLIP_RAMP(i) (0x0002c000u + (i) * 0x1000u) /* 8 KiB: +-2 sample phase ramps */
 #define DEM_DMEM_UNPACK_02   0x0002e000u /*  8 KiB: 1024 x {ANT0,ANT2} int16 */
 #define DEM_DMEM_UNPACK_13   0x00030000u /*  8 KiB: 1024 x {ANT1,ANT3} int16 */
@@ -209,6 +213,9 @@ static inline int dsp_rpc_usb4(volatile struct s2_dsp_rpc_mbox *mb, uint32_t op,
 #define DEM_BANK_GPRE(b)     (DEM_BANK_BASE(b) + 0x4000u) /* 10 KiB: 4 x 2560 B (4 ants x 640 B) */
 #define DEM_BANK_GPST(b)     (DEM_BANK_BASE(b) + 0x6800u) /*  2 KiB: 4 x 320 B (68 bins = 272 B) */
 #define DEM_BANK_NIB(b)      (DEM_BANK_BASE(b) + 0x7000u) /*  2 KiB: 4 x 448 B nibbles */
+/* Door 2 planar 16-bit 4-ant staging in free upper DMEM (0x5c000..0x6cfff = 68 KiB, 72 KiB free below stack) */
+#define DEM_DMEM_P16_STRIDE  0x00004400u /* 17,408 B = 4,352 samples/ant (>= 4*1056 + 4 align pad) */
+#define DEM_DMEM_P16_RAW(a)  (0x0005c000u + ((a) * DEM_DMEM_P16_STRIDE))
 #define DEM_GPRE_ANT_OFF     S2_DEM_GPRE_ANT_OFF          /* 0x280 = 640 B per antenna */
 #define DEM_GPST_SYM_STRIDE  0x00000140u
 #define DEM_NIB_SYM_STRIDE   0x000001c0u
@@ -454,8 +461,8 @@ static inline void s2_demod_set_dc_4ant(const int16_t dc_q4[4][2], uint32_t unpa
                   (((uint32_t)(uint16_t)(int16_t)(dc_q4[2][1] >> rsh)) << 16);
     uint32_t p3 = ((uint32_t)(uint16_t)(int16_t)(dc_q4[3][0] >> rsh)) |
                   (((uint32_t)(uint16_t)(int16_t)(dc_q4[3][1] >> rsh)) << 16);
-    volatile uint32_t *dc02 = (volatile uint32_t *)(uintptr_t)(DEM_SRAM_BATCH + 0x680u);
-    volatile uint32_t *dc13 = (volatile uint32_t *)(uintptr_t)(DEM_SRAM_BATCH + 0x6c0u);
+    volatile uint32_t *dc02 = (volatile uint32_t *)(uintptr_t)(DEM_SRAM_BATCH + DEM_BATCH_OFF_DC);
+    volatile uint32_t *dc13 = (volatile uint32_t *)(uintptr_t)(DEM_SRAM_BATCH + DEM_BATCH_OFF_DC + 0x40u);
     for (uint32_t m = 0u; m < 8u; m++) {
         dc02[2u * m + 0u] = p0; dc02[2u * m + 1u] = p2;
         dc13[2u * m + 0u] = p1; dc13[2u * m + 1u] = p3;
@@ -657,11 +664,12 @@ static void s2_demod_kick_bank_async(volatile struct s2_dsp_rpc_mbox *mb, uint32
                                      uint32_t src_axi1, uint32_t len1,
                                      uint32_t n_syms, uint32_t stride, uint32_t cp_skip,
                                      uint32_t ants, uint32_t ant_word_off, uint32_t do_shl3,
-                                     uint32_t run_mrc, uint32_t pkt_base_axi)
+                                     uint32_t run_mrc, uint32_t pkt_base_axi,
+                                     uint32_t p16_lane_stride, uint32_t p16_pad)
 {
     struct s2_dsp_batch_cmd *cmds = (struct s2_dsp_batch_cmd *)(uintptr_t)DEM_SRAM_BATCH;
-    struct s2_dsp_mrc_params *mp  = (struct s2_dsp_mrc_params *)(uintptr_t)(DEM_SRAM_BATCH + 0x500u);
-    struct s2_ofdm_rot_slice_params *rp = (struct s2_ofdm_rot_slice_params *)(uintptr_t)(DEM_SRAM_BATCH + 0x580u);
+    struct s2_dsp_mrc_params *mp  = (struct s2_dsp_mrc_params *)(uintptr_t)(DEM_SRAM_BATCH + DEM_BATCH_OFF_MRC);
+    struct s2_ofdm_rot_slice_params *rp = (struct s2_ofdm_rot_slice_params *)(uintptr_t)(DEM_SRAM_BATCH + DEM_BATCH_OFF_ROT);
     uint32_t nc = 0u;
     struct s2_dem_bank_meta *bm = &g_dem_bank[b];
     const uint32_t gpre_stride = s2_dem_gpre_sym_stride(ants);
@@ -699,18 +707,30 @@ static void s2_demod_kick_bank_async(volatile struct s2_dsp_rpc_mbox *mb, uint32
         s2_ofdm_demod_predict_gather(&g_ofdm_dem, look, &bm->use_full[f], &bm->pred_ph[f]);
     }
 
-    /* (b) Front-end: DDMA_IN -> [UNPACK/NCO] -> FFT -> GATHER_PRE -> DDMA_OUT */
-    if (len0 > 0u) {
-        dem_batch_push(cmds, &nc, S2_DSP_OP_DDMA_IN, src_axi0, DEM_DMEM_RAW, len0, 0u);
-    }
-    if (len1 > 0u) {
-        dem_batch_push(cmds, &nc, S2_DSP_OP_DDMA_IN, src_axi1, DEM_DMEM_RAW + len0, len1, 0u);
+    /* (b) Front-end: DDMA_IN -> [ZIP/UNPACK/NCO] -> FFT -> GATHER_PRE -> DDMA_OUT */
+    if (p16_lane_stride != 0u) {
+        for (uint32_t a = 0u; a < 4u; a++) {
+            uint32_t dst_a = DEM_DMEM_P16_RAW(a);
+            if (len0 > 0u) {
+                dem_batch_push(cmds, &nc, S2_DSP_OP_DDMA_IN, src_axi0 + a * p16_lane_stride, dst_a, len0, 0u);
+            }
+            if (len1 > 0u) {
+                dem_batch_push(cmds, &nc, S2_DSP_OP_DDMA_IN, src_axi1 + a * p16_lane_stride, dst_a + len0, len1, 0u);
+            }
+        }
+    } else {
+        if (len0 > 0u) {
+            dem_batch_push(cmds, &nc, S2_DSP_OP_DDMA_IN, src_axi0, DEM_DMEM_RAW, len0, 0u);
+        }
+        if (len1 > 0u) {
+            dem_batch_push(cmds, &nc, S2_DSP_OP_DDMA_IN, src_axi1, DEM_DMEM_RAW + len0, len1, 0u);
+        }
     }
 
     /* Update NCO vbase table when frequency changed */
     const int nco_on = (g_dsp_nco_step != 0u && (ants == 4u || ((stride & 7u) == 0u && (cp_skip & 7u) == 0u)));
     if (nco_on && g_dsp_nco_vbase_step != g_dsp_nco_step) {
-        volatile uint32_t *vb = (volatile uint32_t *)(uintptr_t)(DEM_SRAM_BATCH + 0x600u);
+        volatile uint32_t *vb = (volatile uint32_t *)(uintptr_t)(DEM_SRAM_BATCH + DEM_BATCH_OFF_NCO);
         float dphi = (float)(int32_t)g_dsp_nco_step * (6.283185307f / 4294967296.0f);
         for (uint32_t m = 0u; m < 16u; m++) {
             uint32_t w = s2_q15_phasor_sc((float)m * dphi, 32766.0f);
@@ -724,10 +744,17 @@ static void s2_demod_kick_bank_async(volatile struct s2_dsp_rpc_mbox *mb, uint32
     if (ants == 4u) {
         const uint32_t unpack_sh = do_shl3 ? 4u : 3u;
         const uint32_t unpack_a3 = g_dem_dc_on ? (DEM_DMEM_BATCH_DC | unpack_sh) : unpack_sh;
+        const uint32_t zip_dc    = g_dem_dc_on ? DEM_DMEM_BATCH_DC : 0u;
         for (uint32_t f = 0u; f < n_syms; f++) {
-            uint32_t sym_byte = (f * stride + cp_skip) << 3;
-            dem_batch_push(cmds, &nc, S2_DSP_OP_OFDM_UNPACK_4ANT,
-                           DEM_DMEM_RAW + sym_byte, DEM_DMEM_UNPACK_02, DEM_DMEM_UNPACK_13, unpack_a3);
+            if (p16_lane_stride != 0u) {
+                uint32_t sym_byte = (p16_pad + f * stride + cp_skip) << 2;
+                dem_batch_push(cmds, &nc, S2_DSP_OP_OFDM_ZIP_4ANT,
+                               DEM_DMEM_P16_RAW(0u) + sym_byte, DEM_DMEM_UNPACK_02, DEM_DMEM_UNPACK_13, zip_dc);
+            } else {
+                uint32_t sym_byte = (f * stride + cp_skip) << 3;
+                dem_batch_push(cmds, &nc, S2_DSP_OP_OFDM_UNPACK_4ANT,
+                               DEM_DMEM_RAW + sym_byte, DEM_DMEM_UNPACK_02, DEM_DMEM_UNPACK_13, unpack_a3);
+            }
             if (nco_on) {
                 uint32_t phi_f    = g_dsp_nco_phase + cp_skip * g_dsp_nco_step;
                 float    ang0     = -(float)(int32_t)phi_f * (6.283185307f / 4294967296.0f);
@@ -894,7 +921,7 @@ static int s2_demod_flush_rot_slice(volatile struct s2_dsp_rpc_mbox *mb, uint32_
     struct s2_dem_bank_meta *bm = &g_dem_bank[b];
     if (!bm->need_rot_slice) return 0;
     struct s2_dsp_batch_cmd *cmds = (struct s2_dsp_batch_cmd *)(uintptr_t)DEM_SRAM_BATCH;
-    struct s2_ofdm_rot_slice_params *rp = (struct s2_ofdm_rot_slice_params *)(uintptr_t)(DEM_SRAM_BATCH + 0x580u);
+    struct s2_ofdm_rot_slice_params *rp = (struct s2_ofdm_rot_slice_params *)(uintptr_t)(DEM_SRAM_BATCH + DEM_BATCH_OFF_ROT);
     uint32_t nc = 0u;
     for (uint32_t f = 0u; f < bm->n_syms; f++) {
         rp[f] = bm->rot_p[f];
@@ -1020,7 +1047,7 @@ static int s2_demod_ap_process_bank(uint32_t b, uint32_t ants, int allow_sync_wa
             pkt->ph        = ph_out[f];
             pkt->flags     = (ants == 4u) ? S2_OFDM_SYM_FLAG_4ANT_MRC : ((ants == 2u) ? S2_OFDM_SYM_FLAG_2ANT_MRC : 0u);
             pkt->inner_q15 = 0;
-            pkt->evm_q15   = 0;
+            pkt->evm_q15   = 65535u;
             pkt->band_pwr  = bp_out[f];
             pkt->dl_iq[0]  = 0u; pkt->dl_iq[1] = 0u; pkt->dl_iq[2] = 0u;
             pkt->reserved  = s2_demod_pack_pkt_telem(pkt->sym_idx, ants);
@@ -1168,7 +1195,7 @@ static int s2_demod_finish_bootstrap_bank(volatile struct s2_dsp_rpc_mbox *mb, u
 {
     struct s2_dem_bank_meta *bm = &g_dem_bank[b];
     struct s2_dsp_batch_cmd *cmds = (struct s2_dsp_batch_cmd *)(uintptr_t)DEM_SRAM_BATCH;
-    struct s2_dsp_mrc_params *mp  = (struct s2_dsp_mrc_params *)(uintptr_t)(DEM_SRAM_BATCH + 0x500u);
+    struct s2_dsp_mrc_params *mp  = (struct s2_dsp_mrc_params *)(uintptr_t)(DEM_SRAM_BATCH + DEM_BATCH_OFF_MRC);
     uint32_t nc = 0u;
     s2_cp_mrc_pull_weights();
     if (g_dem_w_dirty) {
@@ -1951,12 +1978,14 @@ static void handle_usb_cmd(const struct s2_usb_cmd *c)
                 (void)s2_dwc3_poll(&g_usb);
                 midstream_ctl_poll(&agc);
                 if (!g_usb.configured) { stream_err = -10; break; }
+                if (agc.stop_req) { timed_out = 0; break; }
                 uint32_t cur_half = (s2_rxdfe_write_ptr() >= mid_addr) ? 1u : 0u;
                 if (cur_half != next_half) {
                     timed_out = 0;
                     break;
                 }
             }
+            if (agc.stop_req) break;
             if (stream_err != 0 || timed_out) {
                 if (stream_err == 0) stream_err = -11;
                 break;
@@ -1991,6 +2020,7 @@ static void handle_usb_cmd(const struct s2_usb_cmd *c)
 
             sent_chunks++;
             next_half ^= 1u;
+            if (agc.stop_req) break;
         }
         uint32_t agc_shots = midstream_ctl_finish(&agc);
         uint32_t end_dt = (uint32_t)(cm7_cycles() - prev_cyc) + rem_cyc;
@@ -2587,7 +2617,7 @@ static void handle_usb_cmd(const struct s2_usb_cmd *c)
             uint32_t td0 = cm7_cycles();
             s2_demod_kick_bank_async(mb, cur_b, src0, len0, src1, len1,
                                      sub, stride, cp_skip, ants, ant_word_off, do_shl3,
-                                     1u, pkt_axi);
+                                     1u, pkt_axi, 0u, 0u);
 
             int need_boot = s2_demod_ap_process_bank(prev_b, ants, 1, c_tmp, g_tmp, good_tmp,
                                                      ph_tmp, bp_tmp, idx_tmp, &slip_sum, &ap_cyc);
@@ -2776,8 +2806,9 @@ static void handle_usb_cmd(const struct s2_usb_cmd *c)
             break;
         }
 
-        const uint32_t rx_ring_base = S2_IQ_RING_SAFE_BASE;  /* 0x73280000 */
-        const uint32_t rx_ring_len  = 0x00080000u;           /* 512 KiB = 65,536 samples */
+        const int      is_door2     = (ants == 4u && s2_door2_active()) ? 1 : 0;
+        const uint32_t rx_ring_base = is_door2 ? S2_DOOR2_RING_BASE : S2_IQ_RING_SAFE_BASE;
+        const uint32_t rx_ring_len  = is_door2 ? (S2_DOOR2_LANE_STRIDE * 4u) : 0x00080000u;
         const uint32_t ring_samps   = 65536u;
         const uint32_t ring_mask    = ring_samps - 1u;
         const uint32_t tx_buf[3]    = { 0x73300000u, 0x73304000u, 0x73308000u };
@@ -2804,23 +2835,31 @@ static void handle_usb_cmd(const struct s2_usb_cmd *c)
         s2_demod_reset_weights_state(ants);
         s2_demod_bank_clear(0u);
         s2_demod_bank_clear(1u);
-        s2_rxdfe_arm_ring(rx_ring_base, rx_ring_len, ant_mask, tap);
+        if (!is_door2) {
+            s2_rxdfe_arm_ring(rx_ring_base, rx_ring_len, ant_mask, tap);
+        }
 
         uint32_t wr0 = 0u, wr1 = 0u;
         uint32_t t_arm = cm7_cycles();
         while ((uint32_t)(cm7_cycles() - t_arm) < 200u * 416000u) {
             (void)s2_dwc3_poll(&g_usb);
-            uint32_t cur = s2_rxdfe_write_ptr();
-            if (cur >= rx_ring_base && cur < rx_ring_base + rx_ring_len) {
+            if (is_door2) {
+                uint32_t cur = S2_REG32(S2_DOOR2_WR_CNT);
                 if (wr0 == 0u) wr0 = cur;
                 else if (cur != wr0) { wr1 = cur; break; }
+            } else {
+                uint32_t cur = s2_rxdfe_write_ptr();
+                if (cur >= rx_ring_base && cur < rx_ring_base + rx_ring_len) {
+                    if (wr0 == 0u) wr0 = cur;
+                    else if (cur != wr0) { wr1 = cur; break; }
+                }
             }
         }
         if (wr1 == 0u) {
-            s2_rxdfe_stop();
+            if (!is_door2) s2_rxdfe_stop();
             s2_cp_mrc_set_idle();
             rsp.status = 0xe0000008u;
-            rsp.v0 = wr0; rsp.v1 = s2_rxdfe_write_ptr();
+            rsp.v0 = wr0; rsp.v1 = is_door2 ? S2_REG32(S2_DOOR2_WR_CNT) : s2_rxdfe_write_ptr();
             send_rsp(&rsp);
             break;
         }
@@ -2829,8 +2868,9 @@ static void handle_usb_cmd(const struct s2_usb_cmd *c)
         rsp.status = 0u;
         rsp.v0     = num_chunks;
         rsp.v1     = tx_chunk_sz;
-        rsp.v2     = wr1 | (g_ofdm_dem.dc_skip ? S2_DEMOD_RSP2_DC_HOLE : 0u) |
-                           (ahead ? S2_DEMOD_RSP2_SKIP_AHEAD : 0u);
+        rsp.v2     = (wr1 & ~7u) | (g_ofdm_dem.dc_skip ? S2_DEMOD_RSP2_DC_HOLE : 0u) |
+                                   (ahead ? S2_DEMOD_RSP2_SKIP_AHEAD : 0u) |
+                                   (is_door2 ? S2_DEMOD_RSP2_DOOR2 : 0u);
         rsp.v3     = (track << 27) | (stride << 16) | (two_ant << 12) | (tap << 8) | ((track & 0x0fu) << 4) | ant_mask |
                      (catchup ? S2_DEMOD_RSP_CATCHUP : 0u) | (keepsh ? S2_DEMOD_RSP_KEEP_SHIFT : 0u) |
                      (g_ofdm_dem.slip ? S2_DEMOD_RSP_SLIP : 0u) | (g_ofdm_dem.level ? S2_DEMOD_RSP_LEVEL : 0u) |
@@ -2845,7 +2885,9 @@ static void handle_usb_cmd(const struct s2_usb_cmd *c)
         int      good_tmp[4];
         uint8_t  ph_tmp[4];
         uint32_t idx_tmp[4];
-        uint32_t rd_samp = (((s2_rxdfe_write_ptr() - rx_ring_base) >> 3) & ring_mask) & ~3u;
+        uint32_t rd_samp = 0u;
+        (void)s2_rxdfe_read_wr_samp(rx_ring_base, rx_ring_len, ring_mask, is_door2, &rd_samp);
+        rd_samp &= ~3u;
         if (do_auto_fe) {
             s2_auto_fe_init(&fe, ant_mask);
             fe.use_dsp_nco  = 1u;
@@ -2865,20 +2907,21 @@ static void handle_usb_cmd(const struct s2_usb_cmd *c)
                 fe.agc_updates++;
             } else {
                 for (uint32_t ag = 0u; ag < 12u; ag++) {
-                    uint32_t base_a = (((s2_rxdfe_write_ptr() - rx_ring_base) >> 3) & ring_mask) & ~3u;
+                    uint32_t base_a = 0u;
+                    (void)s2_rxdfe_read_wr_samp(rx_ring_base, rx_ring_len, ring_mask, is_door2, &base_a);
+                    base_a &= ~3u;
                     uint32_t ta_w = cm7_cycles();
                     while ((uint32_t)(cm7_cycles() - ta_w) < 8u * 416000u) {
                         (void)s2_dwc3_poll(&g_usb);
-                        uint32_t wp = s2_rxdfe_write_ptr();
-                        if (wp >= rx_ring_base && wp < rx_ring_base + rx_ring_len) {
-                            uint32_t ws = ((wp - rx_ring_base) >> 3) & ring_mask;
+                        uint32_t ws = 0u;
+                        if (s2_rxdfe_read_wr_samp(rx_ring_base, rx_ring_len, ring_mask, is_door2, &ws)) {
                             if (((ws - base_a) & ring_mask) >= 4u * S2_OFDM_TSYM) break;
                         }
                     }
                     cm7_dsb();
                     s2_auto_fe_measure_rms(&fe, rx_ring_base, ring_mask, base_a, 4u * S2_OFDM_TSYM);
                     uint32_t rms_c = 0u, pk_c = 0u, ov_lo = 0u, ov_hi = 0u;
-                    if (fe.fmt_4x8b) {
+                    if (fe.fmt_4x8b || fe.fmt_4x16p) {
                         const uint32_t rm[4] = { fe.rms_a0, fe.rms_a1, fe.rms_a2, fe.rms_a3 };
                         const uint32_t pk[4] = { fe.peak_a0, fe.peak_a1, fe.peak_a2, fe.peak_a3 };
                         const uint32_t ov[4] = { fe.over_a0, fe.over_a1, fe.over_a2, fe.over_a3 };
@@ -2888,8 +2931,10 @@ static void handle_usb_cmd(const struct s2_usb_cmd *c)
                             if ((ov[a] & 0xffffu) > ov_lo) ov_lo = ov[a] & 0xffffu;
                             if ((ov[a] >> 16) > ov_hi)     ov_hi = ov[a] >> 16;
                         }
-                        rms_c *= S2_AGC_8B_RMS_MUL;
-                        pk_c  *= S2_AGC_8B_PK_MUL;
+                        if (fe.fmt_4x8b) {
+                            rms_c *= S2_AGC_8B_RMS_MUL;
+                            pk_c  *= S2_AGC_8B_PK_MUL;
+                        }
                     } else {
                         rms_c = (fe.rms_a3 > fe.rms_a2) ? fe.rms_a3 : fe.rms_a2;
                         pk_c  = (fe.peak_a3 > fe.peak_a2) ? fe.peak_a3 : fe.peak_a2;
@@ -2897,19 +2942,21 @@ static void handle_usb_cmd(const struct s2_usb_cmd *c)
                         ov_hi = ((fe.over_a3 >> 16) > (fe.over_a2 >> 16)) ? (fe.over_a3 >> 16) : (fe.over_a2 >> 16);
                     }
                     int changed = 0;
-                    if (fe.fmt_4x8b && s2_amt_lite_active()) {
+                    if ((fe.fmt_4x8b || fe.fmt_4x16p) && s2_amt_lite_active()) {
                         struct s2_agc_ch *chs[4] = { &fe.agc_a0, &fe.agc_a1, &fe.agc_a2, &fe.agc_a3 };
                         const uint32_t rm[4] = { fe.rms_a0, fe.rms_a1, fe.rms_a2, fe.rms_a3 };
                         const uint32_t pk[4] = { fe.peak_a0, fe.peak_a1, fe.peak_a2, fe.peak_a3 };
                         const uint32_t ov[4] = { fe.over_a0, fe.over_a1, fe.over_a2, fe.over_a3 };
+                        const uint32_t rm_mul = fe.fmt_4x8b ? S2_AGC_8B_RMS_MUL : 1u;
+                        const uint32_t pk_mul = fe.fmt_4x8b ? S2_AGC_8B_PK_MUL  : 1u;
                         int chg[4] = { 0, 0, 0, 0 };
                         for (uint32_t a = 0u; a < 4u; a++) {
                             chs[a]->settle_hold  = 0u;
                             chs[a]->lna_cd       = 0u;
                             chs[a]->panic_streak = 3u;
                             chg[a] = agc_peaks
-                                   ? s2_agc_ch_tick_peaks_dt(chs[a], rm[a] * S2_AGC_8B_RMS_MUL, ov[a], 1u)
-                                   : s2_agc_ch_tick(chs[a], rm[a] * S2_AGC_8B_RMS_MUL, pk[a] * S2_AGC_8B_PK_MUL);
+                                   ? s2_agc_ch_tick_peaks_dt(chs[a], rm[a] * rm_mul, ov[a], 1u)
+                                   : s2_agc_ch_tick(chs[a], rm[a] * rm_mul, pk[a] * pk_mul);
                         }
                         if (chg[0] || chg[1]) {
                             s2_auto_apply_gain_pair(0x03u, fe.agc_a0.gain_db, fe.agc_a1.gain_db);
@@ -2942,13 +2989,13 @@ static void handle_usb_cmd(const struct s2_usb_cmd *c)
                     }
                 }
             }
-            rd_samp = (((s2_rxdfe_write_ptr() - rx_ring_base) >> 3) & ring_mask) & ~3u;
+            (void)s2_rxdfe_read_wr_samp(rx_ring_base, rx_ring_len, ring_mask, is_door2, &rd_samp);
+            rd_samp &= ~3u;
             uint32_t t_acq = cm7_cycles();
             while ((uint32_t)(cm7_cycles() - t_acq) < 50u * 416000u) {
                 (void)s2_dwc3_poll(&g_usb);
-                uint32_t wr_p = s2_rxdfe_write_ptr();
-                if (wr_p >= rx_ring_base && wr_p < rx_ring_base + rx_ring_len) {
-                    uint32_t wr_s = ((wr_p - rx_ring_base) >> 3) & ring_mask;
+                uint32_t wr_s = 0u;
+                if (s2_rxdfe_read_wr_samp(rx_ring_base, rx_ring_len, ring_mask, is_door2, &wr_s)) {
                     if (((wr_s - rd_samp) & ring_mask) >= 18u * S2_OFDM_TSYM) {
                         cm7_dsb();
                         if (s2_auto_cp_acquire(&fe, rx_ring_base, ring_mask, rd_samp, &rd_samp, wr_s)) {
@@ -2964,7 +3011,9 @@ static void handle_usb_cmd(const struct s2_usb_cmd *c)
             g_ap_csi_gain_db[2]  = fe.agc_a2.gain_db; g_ap_csi_gain_db[3] = fe.agc_a3.gain_db;
             g_ap_csi_rms[0]      = fe.rms_a0; g_ap_csi_rms[1] = fe.rms_a1;
             g_ap_csi_rms[2]      = fe.rms_a2; g_ap_csi_rms[3] = fe.rms_a3;
-            if (ants == 4u && fe.dc_q4_valid) s2_demod_set_dc_4ant(fe.dc_q4, do_shl3 ? 4u : 3u);
+            if (ants == 4u && fe.dc_q4_valid) {
+                s2_demod_set_dc_4ant(fe.dc_q4, is_door2 ? 0u : (do_shl3 ? 4u : 3u));
+            }
             if (g_ofdm_dem.dc_skip) g_ofdm_dem.dc_q8 = s2_dc_q8(fe.nco_hz);
         }
 
@@ -2979,9 +3028,8 @@ static void handle_usb_cmd(const struct s2_usb_cmd *c)
         struct s2_keep        kp = { keepsh, 0u, 0u, 0 };
         struct s2_track_guard tg = { 0u, 0u, 0u, 0u, 0u };
         {
-            uint32_t wp = s2_rxdfe_write_ptr();
-            if (wp >= rx_ring_base && wp < rx_ring_base + rx_ring_len) {
-                uint32_t ws  = ((wp - rx_ring_base) >> 3) & ring_mask;
+            uint32_t ws = 0u;
+            if (s2_rxdfe_read_wr_samp(rx_ring_base, rx_ring_len, ring_mask, is_door2, &ws)) {
                 uint32_t lag = (ws - rd_samp) & ring_mask;
                 if (lag >= ring_samps - 2048u) {
                     rd_samp = ((ws - 2u * stride) & ring_mask) & ~3u;
@@ -3004,9 +3052,9 @@ static void handle_usb_cmd(const struct s2_usb_cmd *c)
         uint32_t max_proc_us  = 0u;
         uint32_t total_us     = 0u;
         uint32_t rem_cyc      = 0u;
-        uint32_t sum_ap_us    = 0u;
-        uint32_t sum_dsp_us   = 0u;
-        uint32_t sum_proc_us  = 0u;
+        uint64_t sum_ap_us    = 0ULL;
+        uint64_t sum_dsp_us   = 0ULL;
+        uint64_t sum_proc_us  = 0ULL;
         uint32_t relock_cd    = 0u;
         uint32_t low_cp_chunks = 0u;
         uint32_t no_good_chunks = 0u;
@@ -3085,9 +3133,8 @@ static void handle_usb_cmd(const struct s2_usb_cmd *c)
                     (void)s2_dwc3_poll(&g_usb);
                     midstream_ctl_poll(&agc);
                     if (!g_usb.configured) { stream_err = -10; break; }
-                    uint32_t wr_ptr = s2_rxdfe_write_ptr();
-                    if (wr_ptr >= rx_ring_base && wr_ptr < rx_ring_base + rx_ring_len) {
-                        uint32_t wr_samp = ((wr_ptr - rx_ring_base) >> 3) & ring_mask;
+                    uint32_t wr_samp = 0u;
+                    if (s2_rxdfe_read_wr_samp(rx_ring_base, rx_ring_len, ring_mask, is_door2, &wr_samp)) {
                         uint32_t avail   = (wr_samp - rd_samp) & ring_mask;
                         if (avail >= ring_samps - 4096u) {
                             /* Ring overrun or rd wrapped ahead of wr: immediately resync behind live wr_samp
@@ -3104,7 +3151,7 @@ static void handle_usb_cmd(const struct s2_usb_cmd *c)
                             rd_samp = ((wr_samp - 2u * stride) & ring_mask) & ~3u;
                             g_dsp_nco_phase = 0u;
                             last_bank_cyc = cm7_cycles();
-                        } else if (avail >= batch_samps) {
+                        } else if (avail >= batch_samps + (is_door2 ? 4u : 0u)) {
                             timed_out = 0;
                             break;
                         }
@@ -3129,19 +3176,32 @@ static void handle_usb_cmd(const struct s2_usb_cmd *c)
                 }
 
                 uint32_t t_sub0 = cm7_cycles();
-                uint32_t tail_samps = ring_samps - rd_samp;
-                uint32_t src0 = rx_ring_base + (rd_samp << 3);
-                uint32_t len0 = (tail_samps >= batch_samps) ? (batch_samps << 3) : (tail_samps << 3);
-                uint32_t src1 = rx_ring_base;
-                uint32_t len1 = (tail_samps >= batch_samps) ? 0u : ((batch_samps - tail_samps) << 3);
+                uint32_t src0, len0, src1, len1, p16_pad = 0u;
+                if (is_door2) {
+                    /* Door 2 planar 16-bit is 4 B/sample: align DDMA_IN down to 4 samples (16 B) and
+                     * pass pad (0 or 2 samples) to OP_OFDM_ZIP_4ANT so +-2 sample slips stay 16B aligned! */
+                    uint32_t rd_aln = rd_samp & ~3u;
+                    p16_pad         = rd_samp - rd_aln;
+                    uint32_t copy_s = (batch_samps + p16_pad + 3u) & ~3u;
+                    uint32_t tail_s = ring_samps - rd_aln;
+                    src0 = rx_ring_base + (rd_aln << 2);
+                    len0 = (tail_s >= copy_s) ? (copy_s << 2) : (tail_s << 2);
+                    src1 = rx_ring_base;
+                    len1 = (tail_s >= copy_s) ? 0u : ((copy_s - tail_s) << 2);
+                } else {
+                    uint32_t tail_samps = ring_samps - rd_samp;
+                    src0 = rx_ring_base + (rd_samp << 3);
+                    len0 = (tail_samps >= batch_samps) ? (batch_samps << 3) : (tail_samps << 3);
+                    src1 = rx_ring_base;
+                    len1 = (tail_samps >= batch_samps) ? 0u : ((batch_samps - tail_samps) << 3);
+                }
 
                 /* Check ring overrun & full-lap (>2.04 ms elapsed since prev bank) before advancing rd_samp */
                 {
                     uint32_t bank_dt_cyc = (uint32_t)(t_sub0 - last_bank_cyc);
                     last_bank_cyc = t_sub0;
-                    uint32_t wr_ptr2 = s2_rxdfe_write_ptr();
-                    if (wr_ptr2 >= rx_ring_base && wr_ptr2 < rx_ring_base + rx_ring_len) {
-                        uint32_t wr_samp2 = ((wr_ptr2 - rx_ring_base) >> 3) & ring_mask;
+                    uint32_t wr_samp2 = 0u;
+                    if (s2_rxdfe_read_wr_samp(rx_ring_base, rx_ring_len, ring_mask, is_door2, &wr_samp2)) {
                         uint32_t lag = (wr_samp2 - rd_samp) & ring_mask;
                         int is_lap = (k > 0u || b > 0u) && (bank_dt_cyc > 850000u); /* >2.04 ms vs 2.43 ms ring */
                         if (is_lap || lag > ring_samps - 4096u || lag < batch_samps) {
@@ -3166,7 +3226,8 @@ static void handle_usb_cmd(const struct s2_usb_cmd *c)
                 uint32_t td0 = cm7_cycles();
                 s2_demod_kick_bank_async(mb, cur_b, src0, len0, src1, len1,
                                          4u, stride, cp_skip, ants, ant_word_off, do_shl3,
-                                         1u, pkt_axi);
+                                         1u, pkt_axi,
+                                         is_door2 ? S2_DOOR2_LANE_STRIDE : 0u, p16_pad);
 
                 /* CONCURRENTLY on AP: process Bank `prev_b` while DSP executes Bank `cur_b`!
                  * Never block on CP weight build inside the live streaming loop (allow_sync_wait=0). */
@@ -3241,9 +3302,8 @@ static void handle_usb_cmd(const struct s2_usb_cmd *c)
             if (cp_anchor_cd > 0u) cp_anchor_cd--;
             if (do_auto_fe) {
                 if (ring_lapped) {
-                    uint32_t wr_p_fe = s2_rxdfe_write_ptr();
-                    uint32_t wr_s_fe = (wr_p_fe >= rx_ring_base && wr_p_fe < rx_ring_base + rx_ring_len)
-                                       ? (((wr_p_fe - rx_ring_base) >> 3) & ring_mask) : rd_samp;
+                    uint32_t wr_s_fe = rd_samp;
+                    (void)s2_rxdfe_read_wr_samp(rx_ring_base, rx_ring_len, ring_mask, is_door2, &wr_s_fe);
                     if (relock_cd == 0u) {
                         /* Force reacquire after a DMA ring lap once cooldown allows */
                         fe.state       = 1u;
@@ -3307,9 +3367,8 @@ static void handle_usb_cmd(const struct s2_usb_cmd *c)
                                              (fe.agc_a1.lna_high ? 2u : 0u) |
                                              (fe.agc_a2.lna_high ? 4u : 0u) |
                                              (fe.agc_a3.lna_high ? 8u : 0u);
-                    uint32_t wr_p_fe = s2_rxdfe_write_ptr();
-                    uint32_t wr_s_fe = (wr_p_fe >= rx_ring_base && wr_p_fe < rx_ring_base + rx_ring_len)
-                                       ? (((wr_p_fe - rx_ring_base) >> 3) & ring_mask) : rd_samp;
+                    uint32_t wr_s_fe = rd_samp;
+                    (void)s2_rxdfe_read_wr_samp(rx_ring_base, rx_ring_len, ring_mask, is_door2, &wr_s_fe);
                     const uint32_t max_no_good = (g_ofdm_dem.weights_valid && g_ofdm_dem.sym_in >= 2048u) ? 400u : 24u;
                     /* Allow coasting up to 500 ms through snowy -8..-4.5 dB video (matching host snow-through);
                      * only trigger fast 40 ms relock on severe off-boundary ISI (> -4.5 dB EVM, or > -6 dB with
@@ -3388,9 +3447,8 @@ static void handle_usb_cmd(const struct s2_usb_cmd *c)
                             int boundary_lost = 0;
                             {
                                 uint32_t dt_us = (cm7_cycles() - t_acq_done) / 416u;
-                                uint32_t wp = s2_rxdfe_write_ptr();
-                                if (wp >= rx_ring_base && wp < rx_ring_base + rx_ring_len) {
-                                    uint32_t ws  = ((wp - rx_ring_base) >> 3) & ring_mask;
+                                uint32_t ws = 0u;
+                                if (s2_rxdfe_read_wr_samp(rx_ring_base, rx_ring_len, ring_mask, is_door2, &ws)) {
                                     uint32_t lag = (ws - rd_samp) & ring_mask;
                                     if (dt_us >= 2000u || lag >= ring_samps - 1024u) {
                                         /* Extreme stall wrapped RXDFE ring: snap safely and retry acquire immediately */
@@ -3417,9 +3475,8 @@ static void handle_usb_cmd(const struct s2_usb_cmd *c)
                                 /* Refresh last_bank_cyc after an acquire scan so the next bank never trips the
                                  * 2.04 ms lap timer, and only resync rd_samp on an actual lap or near-lap
                                  * (>57,344 samps) so valid buffered samples are never discarded! */
-                                uint32_t wp = s2_rxdfe_write_ptr();
-                                if (wp >= rx_ring_base && wp < rx_ring_base + rx_ring_len) {
-                                    uint32_t ws  = ((wp - rx_ring_base) >> 3) & ring_mask;
+                                uint32_t ws = 0u;
+                                if (s2_rxdfe_read_wr_samp(rx_ring_base, rx_ring_len, ring_mask, is_door2, &ws)) {
                                     uint32_t lag = (ws - rd_samp) & ring_mask;
                                     if (ring_lapped || lag > ring_samps - 8192u) {
                                         rd_samp = ((ws - 2u * stride) & ring_mask) & ~3u;
@@ -3438,7 +3495,9 @@ static void handle_usb_cmd(const struct s2_usb_cmd *c)
                     g_ap_csi_gain_db[2]  = fe.agc_a2.gain_db; g_ap_csi_gain_db[3] = fe.agc_a3.gain_db;
                     g_ap_csi_rms[0]      = fe.rms_a0; g_ap_csi_rms[1] = fe.rms_a1;
                     g_ap_csi_rms[2]      = fe.rms_a2; g_ap_csi_rms[3] = fe.rms_a3;
-                    if (ants == 4u && fe.dc_q4_valid) s2_demod_set_dc_4ant(fe.dc_q4, do_shl3 ? 4u : 3u);
+                    if (ants == 4u && fe.dc_q4_valid) {
+                        s2_demod_set_dc_4ant(fe.dc_q4, is_door2 ? 0u : (do_shl3 ? 4u : 3u));
+                    }
                 }
                 if (g_ofdm_dem.dc_skip) g_ofdm_dem.dc_q8 = s2_dc_q8(fe.nco_hz);
             }
@@ -3465,9 +3524,9 @@ static void handle_usb_cmd(const struct s2_usb_cmd *c)
             }
             /* Catch-up after reset + skip-ahead before ring overrun mark (preserves frame alignment via sym_idx!) */
             if (catchup || ahead) {
-                const uint32_t wp = s2_rxdfe_write_ptr();
-                if (wp >= rx_ring_base && wp < rx_ring_base + rx_ring_len) {
-                    const uint32_t lag = ((((wp - rx_ring_base) >> 3) & ring_mask) - rd_samp) & ring_mask;
+                uint32_t ws = 0u;
+                if (s2_rxdfe_read_wr_samp(rx_ring_base, rx_ring_len, ring_mask, is_door2, &ws)) {
+                    const uint32_t lag = (ws - rd_samp) & ring_mask;
                     const int ready    = (g_dem_gtbls_uploaded && g_ofdm_dem.weights_valid) ? 1 : 0;
                     const int lapped   = (ring_lapped || ck_was_lapped) ? 1 : 0;
                     uint32_t sk = s2_catchup_end(&cu, ck_restarted, ready, lapped, lag, batch_samps);
@@ -3551,7 +3610,7 @@ static void handle_usb_cmd(const struct s2_usb_cmd *c)
         }
         uint32_t end_dt = (uint32_t)(cm7_cycles() - prev_cyc) + rem_cyc;
         total_us += end_dt / 416u;
-        s2_rxdfe_stop();
+        if (!is_door2) s2_rxdfe_stop();
         s2_cp_mrc_set_idle();
 
         g_demod_status      = (stream_err == 0) ? 0u : (0xe0000180u | (uint32_t)(-stream_err));
@@ -3559,9 +3618,9 @@ static void handle_usb_cmd(const struct s2_usb_cmd *c)
         g_demod_us          = total_us;
         g_demod_overruns    = overruns;
         g_demod_max_proc_us = max_proc_us;
-        g_demod_avg_proc_us = (sent_chunks > 0u) ? (sum_proc_us / sent_chunks) : 0u;
-        g_demod_avg_ap_us   = (sent_chunks > 0u) ? (sum_ap_us / sent_chunks) : 0u;
-        g_demod_avg_dsp_us  = (sent_chunks > 0u) ? (sum_dsp_us / sent_chunks) : 0u;
+        g_demod_avg_proc_us = (sent_chunks > 0u) ? (uint32_t)s2_udiv64(sum_proc_us, (uint64_t)sent_chunks) : 0u;
+        g_demod_avg_ap_us   = (sent_chunks > 0u) ? (uint32_t)s2_udiv64(sum_ap_us, (uint64_t)sent_chunks) : 0u;
+        g_demod_avg_dsp_us  = (sent_chunks > 0u) ? (uint32_t)s2_udiv64(sum_dsp_us, (uint64_t)sent_chunks) : 0u;
         break;
     }
 

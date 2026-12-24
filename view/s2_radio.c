@@ -35,6 +35,7 @@ typedef struct {
     int             fd;
     unsigned int    iface;
     int             amt_lite;
+    int             door2;
     int             streaming;
     volatile int    stop_req;
     int             thread_started;
@@ -464,8 +465,10 @@ int s2_radio_tune(int freq_mhz, int band_narrow, int two_ant, int gain_db, int u
             }
         }
         const int lo_off_khz = radio_s2_lo_khz_for_band(band_narrow);
+        const int no_door2 = (getenv("OFDM_NO_DOOR2") && atoi(getenv("OFDM_NO_DOOR2")) != 0) ? 1 : 0;
         const uint32_t cfg_a1 = ant_mask | (((uint32_t)lo_off_khz & 0x7fffu) << 16) |
-                                (band_narrow ? S2_AMT_LITE_CFG_NARROW : 0u);
+                                (band_narrow ? S2_AMT_LITE_CFG_NARROW : 0u) |
+                                (no_door2 ? S2_AMT_LITE_CFG_NO_DOOR2 : 0u);
         if (s2_rpc(g_s2.fd, S2_USB_OP_AMT_LITE, S2_AMT_LITE_CONFIGURE,
                    (uint32_t)freq_mhz * 1000u, cfg_a1, (uint32_t)(int32_t)gain_db, &rsp, NULL, 0u) != 0 ||
             rsp.status != 0u) {
@@ -737,10 +740,12 @@ int s2_radio_start(int two_ant, int auto_fe) {
         fprintf(stderr, "s2_radio: DEMOD_STREAM start failed st=0x%08x\n", rsp.status);
         return -1;
     }
+    g_s2.door2 = (rsp.v2 & S2_DEMOD_RSP2_DOOR2) ? 1 : 0;
     fprintf(stderr,
-            "s2_radio: DEMOD_STREAM started (%d-ant track=%u slip=%d level=%d catchup=%d keep_shift=%d "
+            "s2_radio: DEMOD_STREAM started (%d-ant%s track=%u slip=%d level=%d catchup=%d keep_shift=%d "
             "skip_ahead=%d agc_peaks=%d dc_hole=%d%s)\n",
-            n_ants, (rsp.v3 >> 27) & 0x1fu,
+            n_ants, g_s2.door2 ? " door2-p16" : "",
+            (rsp.v3 >> 27) & 0x1fu,
             (rsp.v3 & S2_DEMOD_RSP_SLIP) ? 1 : 0,
             (rsp.v3 & S2_DEMOD_RSP_LEVEL) ? 1 : 0,
             (rsp.v3 & S2_DEMOD_RSP_CATCHUP) ? 1 : 0,
@@ -767,6 +772,10 @@ int s2_radio_start(int two_ant, int auto_fe) {
     }
     g_s2.thread_started = 1;
     return 0;
+}
+
+int s2_radio_is_door2(void) {
+    return g_s2.door2;
 }
 
 const struct s2_ofdm_sym_pkt *s2_radio_next(int timeout_ms, size_t *out_count) {

@@ -61,6 +61,9 @@ int s2_radio_tune(int freq_mhz, int band_narrow, int two_ant, int gain_db, int u
 /* Start continuous Phase C demodulation streaming (`struct s2_ofdm_sym_pkt` x 32 per URB). */
 int s2_radio_start(int two_ant, int auto_fe);
 
+/* Returns 1 when the active 4-antenna stream uses Door 2 planar 16-bit DMA (12-bit RMS scale). */
+int s2_radio_is_door2(void);
+
 /* Non-blocking mid-stream gain latch (when auto_fe == 0 or manual override). */
 int s2_radio_gain(int gain_db, int two_ant);
 
