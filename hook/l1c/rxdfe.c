@@ -14,7 +14,6 @@
 #define MDM_CLK_BASE      0x5200cc50u
 #define MDM_RST_BASE      0x50013000u
 #define DUMP_DMA_BASE     0x50020000u
-#define BUS_QOS_BASE      0x40005000u
 #define DTCM_TO_GLOBAL    0x51200000u /* 0x200xxxxx -> 0x712xxxxx */
 
 #define DESC_RING_SLOTS   32u
@@ -37,22 +36,63 @@ static uint32_t g_resamp_step;
 static uint32_t g_submitted[RXDFE_NUM_LANES] = { 0u, 0u, 0u, 0u };
 static uint32_t g_seq[RXDFE_NUM_LANES] = { 0u, 0u, 0u, 0u };
 
-static const uint32_t k_desc_template[DESC_WORDS] = {
-    0x0140e090u, 0x100e0000u, 0x00000000u, 0x00000000u,
-    0x00000000u, 0x00000000u, 0x2ab79f89u, 0xe146900cu,
-    0xc013c410u, 0xf0000000u, 0x01ff0000u, 0x00000000u,
-    0x0000b504u, 0x80000800u, 0xa0000000u, 0x56000000u,
-    0x00000000u, 0x00117001u, 0x00800000u, 0x04000000u,
-    0x04000400u, 0x04000000u, 0x04000400u, 0x10000000u,
-    0x88080800u, 0x3a000000u, 0x00004780u, 0x03c656c5u,
-    0x06b36424u, 0x00000000u, 0x00000000u, 0x00000000u,
-    0x2497b425u, 0x8d100000u, 0x80000400u, 0x0000000fu,
-    0x00000000u, 0x13001d0bu, 0x00010136u, 0x78000000u,
-};
+/* RXDFE per-lane descriptor bitfield definitions (OpenOFDM continuous raw-IQ dump mode).
+ * See docs/SPARROW2_RXDFE.md for the full silicon-verified register & descriptor map.
+ * Unused symbol-framer (d[0..5]), DCOC/pre-gain overrides (d[14..16]), HW power meters
+ * (d[17..24]), and disabled clipper/notch (d[25..28]) words stay zero. */
+#define RXDFE_D6_BYPASS_WINRAM  (1u << 0)     /* bypass +0x800 Hann window RAM (required for raw IQ) */
+#define RXDFE_D6_BYPASS_CHFIR   (1u << 3)     /* bypass narrowband channel FIR */
+#define RXDFE_D6_BYPASS_HB_MASK (0x3fu << 7)  /* bypass unused half-band decimators (keep /4 active) */
+#define RXDFE_D6_BYPASS_STAGES  (0x0fu << 15) /* bypass extra wideband filter stages */
+#define RXDFE_D6_BYPASS_IQMC    (3u << 20)    /* bypass HW IQMC & fractional-delay FIR */
+#define RXDFE_D6_BYPASS_DCOC    (1u << 22)    /* 0 = HW DCOC active, 1 = bypassed */
+#define RXDFE_D6_BYPASS_POST    ((1u << 23) | (1u << 25) | (1u << 27) | (1u << 29))
+#define RXDFE_D6_CTRL_DEFAULT   (RXDFE_D6_BYPASS_WINRAM | RXDFE_D6_BYPASS_CHFIR | \
+                                 RXDFE_D6_BYPASS_HB_MASK | RXDFE_D6_BYPASS_STAGES | \
+                                 RXDFE_D6_BYPASS_IQMC | RXDFE_D6_BYPASS_POST)
+
+#define RXDFE_D7_DCOC_EN(v)     (((uint32_t)(v) & 0xfu) << 28)
+#define RXDFE_D7_SHIFT3(v)      (((uint32_t)(v) & 0xfu) << 24)
+#define RXDFE_D7_SHIFT2(v)      (((uint32_t)(v) & 0xfu) << 20)
+#define RXDFE_D7_SHIFT1(v)      (((uint32_t)(v) & 0xfu) << 16)
+#define RXDFE_D7_DCOC_TC(v)     (((uint32_t)(v) & 0xfu) << 12) /* log2 DCOC avg window (2^9 = 512) */
+#define RXDFE_D7_STAGE_EN       (3u << 2)
+#define RXDFE_D7_SHIFTS_DEFAULT (RXDFE_D7_DCOC_EN(0xeu) | RXDFE_D7_SHIFT3(1u) | \
+                                 RXDFE_D7_SHIFT2(4u) | RXDFE_D7_SHIFT1(6u) | \
+                                 RXDFE_D7_DCOC_TC(9u) | RXDFE_D7_STAGE_EN)
+
+#define RXDFE_D8_WIN(len, rep)  ((3u << 30) | (((uint32_t)(rep) & 0x3ffu) << 20) | ((uint32_t)(len) & 0xfffffu))
+#define RXDFE_D9_DCOC_LOG2(n)   (((uint32_t)(n) & 0xfu) << 28)
+
+/* Unity defaults for HW fractional-delay FIR / IQMC / resampler scale registers (read by silicon
+ * even with d[6] IQMC bypass set; zeroing them drives the internal pipeline into DC rail).
+ * d[34][19:16] is a silicon-verified saturating digital left-shifter (+6 dB/step) upstream of the
+ * 0x30 8-bit >>6 packer: s=2 (+12 dB) turns sat8((x_14<<2)>>6) into sat8(x_14>>4), aligning 4-ant
+ * 8-bit 1:1 with S2_AGC_8B_RMS_MUL=16 and 2-ant's 280 LSB RFIC operating point (+12 dB headroom). */
+#define RXDFE_D10_FIR_UNITY     (0x1ffu << 16)                    /* center tap2 = 1.0 (Q9) */
+#define RXDFE_D12_IQMC_UNITY    ((0x5a8u << 5) | 4u)              /* 1/sqrt(2) scale + shift 4 */
+#define RXDFE_D13_QGAIN_UNITY   ((1u << 31) | 0x0800u)            /* Q-channel unity 1.0 (Q11) */
+#define RXDFE_D33_RESAMP_CFG    ((1u << 31) | (13u << 24) | (1u << 20))
+#define RXDFE_D34_WIN256        (1u << 31)                        /* 256-sample stat/power window */
+#define RXDFE_D34_GAIN_SH(s)    (((uint32_t)(s) & 0xfu) << 16)    /* saturating left-shift (+6*s dB) */
+#define RXDFE_D34_RESAMP_UNITY  0x0400u                           /* resampler unity 1.0 (Q10) */
+#define RXDFE_D34_SHIFT_4ANT    2u                                /* +12 dB for 3/4-ant 8-bit mode */
+#define RXDFE_D35_PACK_CFG      0x0000000fu
+#define RXDFE_D37_DMA_BURST0    0x13001d0bu
+#define RXDFE_D38_DMA_BURST1    0x00010136u
 
 static uint32_t lane_base(unsigned lane)
 {
     return RXDFE_LANE0_BASE + lane * RXDFE_LANE_STRIDE;
+}
+
+static uint32_t active_lane_count(uint32_t ant_mask)
+{
+    uint32_t n = 0u;
+    for (unsigned i = 0u; i < RXDFE_NUM_LANES; i++) {
+        if (ant_mask & (1u << i)) n++;
+    }
+    return n;
 }
 
 static uint32_t lane_dump_tag(unsigned lane, uint32_t ant_mask)
@@ -76,11 +116,24 @@ static uint32_t lane_dump_tag(unsigned lane, uint32_t ant_mask)
 static void fill_slot(unsigned lane, uint32_t slot, uint32_t nco_step, uint32_t resamp_step)
 {
     uint32_t *d = g_desc_ring[lane][slot];
+    uint32_t gain_sh = (active_lane_count(g_active_mask) > 2u) ? RXDFE_D34_SHIFT_4ANT : 0u;
     for (unsigned i = 0u; i < DESC_WORDS; i++) {
-        d[i] = k_desc_template[i];
+        d[i] = 0u;
     }
+    d[6]  = RXDFE_D6_CTRL_DEFAULT;
+    d[7]  = RXDFE_D7_SHIFTS_DEFAULT;
+    d[8]  = RXDFE_D8_WIN(246800u, 1u);
+    d[9]  = RXDFE_D9_DCOC_LOG2(15u);
+    d[10] = RXDFE_D10_FIR_UNITY;
+    d[12] = RXDFE_D12_IQMC_UNITY;
+    d[13] = RXDFE_D13_QGAIN_UNITY;
     d[29] = nco_step;
     d[32] = resamp_step;
+    d[33] = RXDFE_D33_RESAMP_CFG;
+    d[34] = RXDFE_D34_WIN256 | RXDFE_D34_GAIN_SH(gain_sh) | RXDFE_D34_RESAMP_UNITY;
+    d[35] = RXDFE_D35_PACK_CFG;
+    d[37] = RXDFE_D37_DMA_BURST0;
+    d[38] = RXDFE_D38_DMA_BURST1;
     uint32_t tag = lane_dump_tag(lane, g_active_mask);
     d[39] = tag | ((g_seq[lane] & 0xffu) << 8);
     g_seq[lane]++;
@@ -151,9 +204,8 @@ static void start_modem_timer(void)
 
 static void arm_dump_dma(void)
 {
-    for (uint32_t off = 0x4cu; off <= 0xb4u; off += 4u) {
-        S2_REG32(BUS_QOS_BASE + off) = 0x00040060u;
-    }
+    /* Internal SHARERAM dump DMA only — do not mux GPIO0_0..26 (0x4000504c..0x400050b4) to
+     * external parallel-dump ALT4 (stock 0x7301e368 only runs that when RAM dump is disabled). */
     /* Reset and enable dump DMA block (stock L1C 0x6308..0x633c) */
     S2_REG32(MDM_RST_BASE + 0x120u) = 3u;
     S2_REG32(MDM_RST_BASE + 0x124u) = 3u;
@@ -382,12 +434,12 @@ int s2_amt_lite_rxdfe_measure_dc(uint32_t ant_mask, int32_t mean_i[4], int32_t m
     uint32_t cur0 = S2_REG32(DUMP_DMA_BASE + 0x5cu);
     uint32_t cur1 = cur0;
     uint32_t advanced = 0u;
-    for (uint32_t iter = 0u; iter < 500u; iter++) {
+    for (uint32_t iter = 0u; iter < 1000u; iter++) {
         s2_amt_lite_rxdfe_poll((uint32_t *)0, (uint32_t *)0, &cur1);
         for (volatile uint32_t d = 0u; d < 64u; d++) cm7_nop();
         if (cur1 >= IQ_RING_ADDR && cur1 < IQ_RING_ADDR + IQ_RING_LEN && cur0 >= IQ_RING_ADDR) {
             uint32_t diff = (cur1 - cur0) & (IQ_RING_LEN - 1u);
-            if (diff >= 4096u && iter >= 40u) { advanced = 1u; break; }
+            if (diff >= 8192u && iter >= 40u) { advanced = 1u; break; }
         }
     }
     if (!advanced || cur1 < IQ_RING_ADDR || cur1 >= IQ_RING_ADDR + IQ_RING_LEN) return 0;
@@ -402,7 +454,7 @@ int s2_amt_lite_rxdfe_measure_dc(uint32_t ant_mask, int32_t mean_i[4], int32_t m
         }
     }
 
-    const uint32_t n_samps = 256u;
+    const uint32_t n_samps = 1024u;
     const uint32_t ring_mask = IQ_RING_LEN - 1u;
     uint32_t off = ((cur1 - IQ_RING_ADDR) - n_samps * 8u) & ring_mask;
     off &= ~7u;
@@ -421,8 +473,8 @@ int s2_amt_lite_rxdfe_measure_dc(uint32_t ant_mask, int32_t mean_i[4], int32_t m
         }
         /* Return Q4 mean (16 = 1.0 LSB of 8-bit ADC) for crisp binary search resolution */
         for (unsigned a = 0u; a < 4u; a++) {
-            mean_i[a] = si[a] / 16;
-            mean_q[a] = sq[a] / 16;
+            mean_i[a] = si[a] / 64;
+            mean_q[a] = sq[a] / 64;
         }
     } else {
         /* 1/2-ant 16-bit format: {slot0_i, slot0_q, slot1_i, slot1_q} */
@@ -436,8 +488,8 @@ int s2_amt_lite_rxdfe_measure_dc(uint32_t ant_mask, int32_t mean_i[4], int32_t m
         }
         /* Return Q0 mean (1 = 1.0 LSB of 16-bit ADC) */
         for (unsigned a = 0u; a < 4u; a++) {
-            mean_i[a] = si[a] / 256;
-            mean_q[a] = sq[a] / 256;
+            mean_i[a] = si[a] / 1024;
+            mean_q[a] = sq[a] / 1024;
         }
     }
     return 1;

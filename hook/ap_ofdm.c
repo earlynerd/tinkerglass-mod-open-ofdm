@@ -3268,10 +3268,11 @@ static void handle_usb_cmd(const struct s2_usb_cmd *c)
                     }
                 }
                 /* Pilot-driven phase-continuous CEVA-XC DSP NCO runs every chunk (< 1 us, zero SHARERAM reads!)
-                 * Require >= 4 good symbols in chunk AND valid CP coherence so noise/dropouts never walk NCO away! */
+                 * Require >= 4 good symbols in chunk AND active TRACK state + valid CP coherence so failed
+                 * ACQ scans (which write max-of-528-offsets peak into cp_coh_q10) never walk NCO away! */
                 if (!ring_lapped && g_ofdm_dem.locked && g_ofdm_dem.bad_streak == 0u &&
                     good_k >= 4u && g_ofdm_dem.sym_in >= 32u &&
-                    (!do_auto_fe || fe.cp_coh_q10 >= cp_lock_thr)) {
+                    (!do_auto_fe || (fe.state == 2u && fe.cp_coh_q10 >= cp_lock_thr))) {
                     float cfo = g_ofdm_dem.cfo_hz;
                     if (s2_fabsf(cfo) >= 8.0f && s2_fabsf(cfo) <= 12000.0f) {
                         /* Damped closed-loop phase-continuous DSP NCO (0.08/chunk, 0 HW resets!) */

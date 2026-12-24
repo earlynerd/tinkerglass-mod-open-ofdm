@@ -118,5 +118,22 @@
   - Full on-goggles regression (`test/ofdm_replay_eval.py`, 6/6 scenarios **OVERALL: PASS**):
     - 4 IQ replay scenarios (`ota_r8_2ant_lin.iq`): `baseline_static` `-21.67 dB`, `thermal_ramp_clean` `-21.71 dB`, `cp_offset_anchor` `-21.68 dB` (`bad_vis=0`, `CP=+6(3)`), `endurance_loop_ramp` `-16.76 dB` (`295/5` DL, `NCO_ERR=-50 Hz`).
     - `nosig_4ant_soak` (20.0 s R5 4-ant): **`RT=99.7%`, `OVR=0`, `RDROP=0`, `AVG=981 µs`, `MAX=1,003 µs`, `CP=954 µs`, `NCO_HZ=+0`, `SKIPS=0`, `RST=0`**.
+
+## 2026-12-23 — Sparrow2 RXDFE +12 dB 4-ant hardware shift (`d[34][19:16]=2`), `CAL_DCOC` noise guard & ACQ NCO-drift fix
+
+- **Observed on flight log & bench silicon verification:**
+  1. 4-ant 8-bit `DUMP_DMA` (`0x30`, `d[34][19:16]=0`) shifted post-resampler 14-bit samples right by 6 bits (`x_14 >> 6`), crushing the `+45 dB` room noise floor to `rms = 1.7–2.1 LSB` (`-95..-105 dBm` HUD vs `-83..-87 dBm` 2-ant) and forcing `S2_AGC_8B_RMS_MUL = 16` to drive the RFIC +12 dB hotter than 2-ant (`1,120` vs `280` LSB).
+  2. After enabling `d[34][19:16] = 2` (+12 dB saturating hardware left-shift, `net x_14 >> 4`), initial live Goggles 3 testing at `5917 MHz --gain 45 --ant4` caught two latent bugs exposed by the 4× higher 8-bit noise floor (`rms = 7–10 LSB`):
+     - `s2_amt_lite_cal_dcoc` (`hook/l1c/rfic.c:820`, 256-sample avg, `span >= 32` Q4) false-triggered on `+45 dB` thermal noise (`valid=0xf`, `after=[26,80,33,43]`), perturbing RFIC bank 6 `0x4e..0x51` on A1 into `rms=83, pk=128`.
+     - `nosig_4ant_soak` drifted NCO by `+1,331 Hz` (`-92000 -> -90669 Hz`) with `restarts=0`: failed `s2_auto_cp_acquire()` scans (`fe.state == 1`) wrote their max-of-528-offsets noise peak (`~250/1024 >= cp_lock_thr=240`) into `fe.cp_coh_q10`, passing `hook/ap_ofdm.c:3274` without checking `fe.state == 2u`.
+- **Fixes applied:**
+  - `hook/l1c/rxdfe.c`: Replaced verbatim `k_desc_template` with clean-room symbolic fields (documented in `docs/SPARROW2_RXDFE.md`), renamed `RXDFE_D6_ENABLE_CORE` → `RXDFE_D6_BYPASS_WINRAM`, enabled `RXDFE_D34_GAIN_SH(2u)` (+12 dB) in 3/4-ant 8-bit mode (`0u` in 1/2-ant 16-bit mode), and increased `s2_amt_lite_rxdfe_measure_dc()` averaging from `256` to `1024` samples.
+  - `hook/l1c/rfic.c`: Added full 68-register `rfic_init_iomux()` (`0x400050d0..0x400051dc`); raised `CAL_DCOC` sensitivity guard to `span >= 128` (>22σ above `+45 dB` floor) with per-antenna rollback to `0x08` if residual DC does not strictly decrease.
+  - `hook/ap_ofdm.c`: Gated closed-loop DSP NCO updates on `fe.state == 2u && fe.cp_coh_q10 >= cp_lock_thr`.
+  - `hook/s2/s2_auto_fe.h`: Updated comments documenting `d[34][19:16] = 2` 1:1 alignment with `S2_AGC_8B_RMS_MUL = 16u`.
+- **Verification (DJI Goggles 3 `G3SDADB`, zero external VTX):**
+  - Reproducible builds: `hook/build_ap_ofdm.py --check --target all` PASS (`ap_ofdm.bin` `162,164 B`, `cp_ofdm.bin` `47,824 B`), `l1c_ofdm.bin` `25,164 / 65,536 B` (0 warnings).
+  - Live `5917 MHz +45 dB` parity: 2-ant `A2=-87dBm(rms=146) A3=-83dBm(rms=224)`; 4-ant `A0=-85dBm(rms=10) A1=-88dBm(rms=7) A2=-85dBm(rms=9) A3=-85dBm(rms=10)`, `clip=0x0`, `CAL_DCOC valid=0x0`, `ap_ovr=0`, `ap_avg=872 µs`, `max=1,009 µs`, `nco=-92000 Hz`, `restarts=0`.
+  - Full `test/ofdm_replay_eval.py` (**7/7 OVERALL: PASS**): 5/5 IQ replay scenarios (`-21.68..-21.72 dB`, `0` bad_vis), `nosig_4ant_soak` (20 s R5: **`RT=99.7%`, `OVR=0`, `RDROP=0`, `AVG=868 µs`, `MAX=1,013 µs`, `NCO_HZ=-92000`, `SKIPS=0`, `RST=0`**), `nosig_4ant_noskip` (6 s: **`RT=99.1%`, `OVR=0`, `NCO_HZ=-92000`, `RST=0`**). Stock O4 restored cleanly.
     - `nosig_4ant_noskip` (6.0 s R5 4-ant, `skip_ahead=0, catchup=0`): **`RT=99.2%`, `OVR=0`, `RDROP=0`, `AVG=981 µs`, `MAX=1,003 µs`, `CP=958 µs`, `NCO_HZ=+0`, `SKIPS=0`, `RST=0`**.
   - Restored Goggles 3 cleanly to `stock` O4 mode.

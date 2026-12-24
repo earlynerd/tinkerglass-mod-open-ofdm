@@ -47,15 +47,15 @@
 #define S2_AGC_SETTLE_TICKS    32u /* 32 * 1.25 ms = 40 ms SPI settle hold on gain-up (zero ping-pong!) */
 #define S2_AGC_SETTLE_DN_TICKS 16u /* 16 * 1.25 ms = 20 ms faster step-down on fade re-entry */
 
-/* 4x8-bit RXDFE AGC scaling: maps int8 [10..28] LSB linear RFIC sweet spot (target ~17.5,
- * panic >= 90 LSB, hard >= 108 LSB, rail +-127) onto the 280 / 1450 16-bit AGC curve so
- * 11-12 dB PAPR OFDM signals never soft-clip in the 8-bit ADC. */
+/* 4x8-bit RXDFE AGC scaling: with RXDFE d[34][19:16]=2 (+12 dB saturating left-shift before
+ * the 0x30 >>6 packer -> net x_14>>4), S2_AGC_8B_RMS_MUL=16 aligns int8 [10..28] LSB (target
+ * ~17.5, panic >= 90, hard >= 108, rail +-127) 1:1 onto 2-ant's 280 / 1450 RFIC operating point. */
 #define S2_AGC_8B_RMS_MUL   16u
 #define S2_AGC_8B_PK_MUL    16u
 #define S2_AGC_8B_OVER_LO   90u
 #define S2_AGC_8B_OVER_HI   108u
 
-/* Minimum active RMS gate for CP acquire/track (8-bit +45 dB room noise floor is ~2.5-4.0 LSB!) */
+/* Minimum active RMS gate for CP acquire/track (8-bit +45 dB room noise floor is ~7-10 LSB with d[34] sh=2) */
 #define S2_FE_MIN_RMS_8B    2u
 #define S2_FE_MIN_RMS_16B   15u
 
